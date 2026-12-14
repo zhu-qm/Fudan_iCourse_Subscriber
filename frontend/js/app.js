@@ -528,6 +528,93 @@ document.addEventListener("alpine:init", () => {
       setTimeout(function () { URL.revokeObjectURL(url); }, 0);
     },
 
+    /* ── Browser print / "Save as PDF" ──────────────────────────────── */
+    _safePrintName(name) {
+      return String(name || "笔记").replace(/[\\/:*?"<>|]+/g, "_").trim() || "笔记";
+    },
+    _printCourseHeader(suffix) {
+      var title = (this.currentCourse && this.currentCourse.title) || "课程";
+      var teacher = (this.currentCourse && this.currentCourse.teacher) || "";
+      var html = '<h1>' + ICS.render.escapeHtml(title)
+        + (suffix ? ' · ' + ICS.render.escapeHtml(suffix) : '') + '</h1>';
+      if (teacher) {
+        html += '<div class="meta">任课教师：'
+          + ICS.render.escapeHtml(teacher) + '</div>';
+      }
+      return html;
+    },
+    printLectureSummary() {
+      if (!this.currentLecture
+          || !(this.currentLecture.summary || "").trim()) {
+        this._toast("当前课次没有可打印的摘要", "error");
+        return;
+      }
+      var courseTitle = (this.currentCourse && this.currentCourse.title) || "课程";
+      var subTitle = this.currentLecture.sub_title || this.currentLecture.sub_id || "";
+      var body = this._printCourseHeader("")
+        + '<section class="section">'
+        + '<h2>' + ICS.render.escapeHtml(subTitle)
+        + ' <small>(' + ICS.render.escapeHtml(this.currentLecture.date || "")
+        + ')</small></h2>'
+        + ICS.render.renderForPrint(this.currentLecture.summary || "")
+        + '</section>';
+      ICS.render.printDocument(
+        this._safePrintName(courseTitle) + "_" + this._safePrintName(subTitle) + "_总结",
+        body,
+      );
+    },
+    printCourseNote() {
+      if (!this.courseNote || !(this.courseNote.content || "").trim()) {
+        this._toast("还没有可打印的总复习笔记", "error");
+        return;
+      }
+      var courseTitle = (this.currentCourse && this.currentCourse.title) || "课程";
+      var meta = [];
+      if (this.courseNote.lecture_count) {
+        meta.push("基于 " + this.courseNote.lecture_count + " 次课整理");
+      }
+      if (this.courseNote.generated_at) {
+        meta.push("生成于 " + this.courseNote.generated_at);
+      }
+      if (this.courseNote.model) {
+        meta.push("模型：" + this.courseNote.model);
+      }
+      var body = this._printCourseHeader("总复习笔记")
+        + (meta.length
+          ? '<div class="meta">' + ICS.render.escapeHtml(meta.join(" · ")) + '</div>'
+          : '')
+        + ICS.render.renderForPrint(this.courseNote.content || "");
+      ICS.render.printDocument(
+        this._safePrintName(courseTitle) + "_总复习笔记",
+        body,
+      );
+    },
+    printSelectedLectures() {
+      var selected = this.getExportableLectures().filter(
+        (lec) => this.exportSelection[lec.sub_id]
+      );
+      if (!selected.length) {
+        this._toast("请至少选择一节课程", "error");
+        return;
+      }
+      var courseTitle = (this.currentCourse && this.currentCourse.title) || "课程";
+      var parts = [this._printCourseHeader("课程笔记")];
+      for (var i = 0; i < selected.length; i++) {
+        var lec = selected[i];
+        parts.push(
+          '<section class="section">'
+          + '<h2>' + ICS.render.escapeHtml(lec.sub_title || "Untitled")
+          + ' <small>(' + ICS.render.escapeHtml(lec.date || "") + ')</small></h2>'
+          + ICS.render.renderForPrint(lec.summary || "")
+          + '</section>'
+        );
+      }
+      ICS.render.printDocument(
+        this._safePrintName(courseTitle) + "_课程笔记",
+        parts.join("\n"),
+      );
+    },
+
     /* Prev/next within the current course's lecture list.  Lectures are
        ordered chronologically (parsed from sub_title; see db.js
        _lectureOrderKey), matching the lectures view, so "prev" is the

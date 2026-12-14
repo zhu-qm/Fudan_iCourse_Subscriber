@@ -114,7 +114,7 @@
 
 - **内容**：基于该课程当前全部已处理课次的摘要，按知识专题（而非课次顺序）重新组织，覆盖关键概念、人物/事件/时间线、核心公式与适用条件、对比速查表、易混点与常见考法；数学公式使用 LaTeX（前端用 KaTeX 渲染，邮件/PDF 用本地 MathJax 渲染为图片）。
 - **自动更新**：每天的 `iCourse Check` 运行中，凡是有新课次摘要产出的课程，会自动重新生成总笔记并随当次汇总邮件发送。内容较长时会自动分块 map-reduce，可通过 `COURSE_NOTE_CHUNK_CHARS`（默认 36000）、`COURSE_NOTE_FINAL_INPUT_CHARS`（默认 60000）、`COURSE_NOTE_TIMEOUT`（默认 600 秒）调整，或设置 `COURSE_NOTE_ENABLED=0` 关闭自动生成。
-- **前端查看**：进入课程页后点击顶部「课程总复习笔记」卡片即可查看；支持**复制 Markdown**、**下载 .md**、通过 `export.yml` **导出 PDF 到邮箱**，以及点击「重新生成」手动触发。
+- **前端查看**：进入课程页后点击顶部「课程总复习笔记」卡片即可查看；支持浏览器直接**打印 / 另存为 PDF**（单次课次摘要页、总复习笔记页，以及导出弹窗中选中的多节课次）、**复制 Markdown**、**下载 .md**、通过 `export.yml` **后台导出 PDF 到邮箱**，以及点击「重新生成」手动触发。
 - **手动生成**：在 Actions 中运行 **Generate Course Review Note** workflow（`course_note.yml`），输入课程 ID 即可；勾选 `force` 可忽略已是最新的判断强制重算。对应的命令行脚本为 `scripts/generate_course_note.py --course-id <ID>`。
 - 总笔记保存在加密分片数据库的新表 `course_notes` 中；在 `export.yml` 中勾选 `note_only` 或使用 `scripts/export_course.py --note-only` 可单独导出总笔记。
 
