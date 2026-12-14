@@ -123,6 +123,7 @@ class CourseNoteGeneratorTests(unittest.TestCase):
         self.assertEqual(system_prompt, COURSE_REVIEW_SYSTEM_PROMPT)
         self.assertIn("第一讲摘要", user_prompt)
         self.assertIn("第二讲摘要", user_prompt)
+        self.assertIn("输出篇幅控制在约", user_prompt)
         note = self.db.get_course_note("101")
         self.assertEqual(note["content"], "### 课程知识全景\n总笔记正文")  # fence stripped
         self.assertEqual(note["lecture_count"], 2)
@@ -173,9 +174,41 @@ class CourseNoteGeneratorTests(unittest.TestCase):
         self.assertEqual(prompts[4:6], [merge_prompt] * 2)
         self.assertEqual(prompts[-1], COURSE_REVIEW_SYSTEM_PROMPT)
         self.assertEqual(len(fake.calls), 7)
+        for _, user_prompt in fake.calls:
+            self.assertIn("输出篇幅控制在约", user_prompt)
         note = self.db.get_course_note("101")
         self.assertEqual(note["lecture_count"], 4)
         self.assertIn("fake/final", note["model"])
+
+    def test_truncated_response_is_retried_with_tighter_length_prompt(self):
+        _add_lecture(self.db, "1", "2026-09-08第4-5节", "2026-09-08", "第一讲摘要")
+
+        class TruncatingSummarizer:
+            def __init__(self):
+                self.calls = []
+                self.failed_once = False
+
+            def complete(self, system_prompt, user_prompt, timeout=180,
+                         temperature=None):
+                self.calls.append(system_prompt)
+                if not self.failed_once:
+                    self.failed_once = True
+                    raise RuntimeError(
+                        "All LLM models failed:\n"
+                        "deepseek/test-model: API response was truncated "
+                        "(finish_reason=length)"
+                    )
+                return "### 总复习\n缩短后的总笔记", "fake/model"
+
+        fake = TruncatingSummarizer()
+        gen = CourseNoteGenerator(fake, chunk_chars=4000,
+                                  final_input_chars=4000, timeout=30)
+        outcome = gen.generate(self.db, "101")
+        self.assertEqual(outcome.status, "generated")
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("上一次输出因超过模型最大长度被截断", fake.calls[1])
+        self.assertIn("缩短后的总笔记",
+                      self.db.get_course_note("101")["content"])
 
     def test_unsent_notes_flow_and_delete(self):
         _add_lecture(self.db, "1", "2026-09-08第4-5节", "2026-09-08", "摘要")
