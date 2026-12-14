@@ -13,6 +13,7 @@ on:
         type: string
 
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -22,11 +23,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       # On manual dispatch we honour the ``branch`` input; for the auto
       # push trigger this resolves to '' and actions/checkout falls back
@@ -45,6 +43,40 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: ${{ runner.temp }}/icourse-pages
+
+  # Deploy runs in a separate job (matching GitHub's official Pages starter
+  # workflow).  upload-pages-artifact -> deploy-pages in the same job can
+  # race: deploy-pages@v5 lists workflow artifacts once and sometimes runs
+  # before the newly uploaded "github-pages" artifact is indexed
+  # (actions/deploy-pages#451).  A separate job plus the short polling step
+  # below gives the artifact service time to catch up.
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Wait for Pages artifact to be indexed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          seen=0
+          for i in $(seq 1 30); do
+            count=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=github-pages" --jq '.artifacts | length' 2>/dev/null || echo 0)
+            if [ "$count" -ge 1 ]; then
+              seen=$((seen + 1))
+              if [ "$seen" -ge 2 ]; then
+                echo "github-pages artifact is listed."
+                exit 0
+              fi
+            else
+              seen=0
+            fi
+            sleep 2
+          done
+          echo "::error::github-pages artifact was not listed in time."
+          exit 1
 
       - name: Deploy to GitHub Pages
         id: deployment
