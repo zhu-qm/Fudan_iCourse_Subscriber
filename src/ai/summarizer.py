@@ -130,6 +130,83 @@ class Summarizer:
             )
         return result
 
+    def _iter_models(self):
+        """Yield ``(model_id, client, model)`` in provider/model priority order."""
+        for provider in self.providers:
+            client = self._clients[provider["name"]]
+            for model in provider["models"]:
+                yield f"{provider['name']}/{model}", client, model
+
+    def _call_chat(self, client: OpenAI, model: str, system_prompt: str,
+                   user_prompt: str, timeout: int = 180,
+                   temperature: float | None = None) -> str:
+        """Generic single chat-completion call (no lecture-summary template)."""
+        t0 = time.time()
+        kwargs = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "timeout": timeout,
+        }
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        response = client.chat.completions.create(**kwargs)
+        if not response.choices:
+            raise ValueError("API returned empty choices — likely content filter or quota exceeded")
+        choice = response.choices[0]
+        if getattr(choice, "finish_reason", None) == "length":
+            raise ValueError("API response was truncated (finish_reason=length)")
+        result = choice.message.content
+        if not result or not result.strip():
+            raise ValueError("API returned an empty message")
+        elapsed = time.time() - t0
+        input_chars = len(system_prompt) + len(user_prompt)
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            print(
+                f"[Summarizer] Done ({model}): "
+                f"{input_chars} chars input → {len(result)} chars output"
+                f" in {elapsed:.0f}s "
+                f"(tokens: prompt={getattr(usage,'prompt_tokens','?')}, "
+                f"completion={getattr(usage,'completion_tokens','?')})"
+            )
+        else:
+            print(
+                f"[Summarizer] Done ({model}): {input_chars} chars input"
+                f" → {len(result)} chars output in {elapsed:.0f}s"
+            )
+        return result
+
+    def complete(self, system_prompt: str, user_prompt: str, *,
+                 timeout: int = 180,
+                 temperature: float | None = None) -> tuple[str, str]:
+        """Run a generic chat completion using the same provider/model fallback.
+
+        Used by tasks with their own system prompt (e.g. the course-wide
+        exam review note).  Returns ``(text, model_used)``.
+
+        Raises:
+            RuntimeError: if all providers/models fail.
+        """
+        errors = []
+        for model_id, client, model in self._iter_models():
+            try:
+                result = self._call_chat(
+                    client, model, system_prompt, user_prompt,
+                    timeout=timeout, temperature=temperature,
+                )
+                return result, model_id
+            except Exception as e:
+                print(f"[Summarizer] {model_id} failed: "
+                      f"{type(e).__name__}: {e}")
+                errors.append(f"{model_id}: {e}")
+
+        raise RuntimeError(
+            "All LLM models failed:\n" + "\n".join(errors)
+        )
+
     def summarize(self, title: str, content: str) -> tuple[str, str]:
         """Summarize lecture, trying providers in MODEL_PROVIDERS order.
 
@@ -142,17 +219,14 @@ class Summarizer:
             return ("（内容为空）", "")
 
         errors = []
-        for provider in self.providers:
-            client = self._clients[provider["name"]]
-            for model in provider["models"]:
-                model_id = f"{provider['name']}/{model}"
-                try:
-                    result = self._call_llm(client, model, title, content)
-                    return (result, model_id)
-                except Exception as e:
-                    print(f"[Summarizer] {model_id} failed: "
-                          f"{type(e).__name__}: {e}")
-                    errors.append(f"{model_id}: {e}")
+        for model_id, client, model in self._iter_models():
+            try:
+                result = self._call_llm(client, model, title, content)
+                return (result, model_id)
+            except Exception as e:
+                print(f"[Summarizer] {model_id} failed: "
+                      f"{type(e).__name__}: {e}")
+                errors.append(f"{model_id}: {e}")
 
         raise RuntimeError(
             "All LLM models failed:\n" + "\n".join(errors)

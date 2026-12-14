@@ -309,6 +309,43 @@ class Reporter:
             print(f"[Email] Including {n} previously unsent lecture(s).",
                   flush=True)
 
+    def email_notes_summary(self, n: int):
+        with self._lock:
+            print(f"[Email] Including {n} course review note(s)...", flush=True)
+
+    def email_recovered_notes(self, n: int):
+        with self._lock:
+            print(f"[Email] Including {n} previously unsent course note(s).",
+                  flush=True)
+
+    # ── Course-wide exam review note ─────────────────────────────────────
+
+    def course_note_start(self, course_title: str):
+        with self._lock:
+            print(f"\n[Course Note] Generating exam review note for "
+                  f"[{course_title}]...", flush=True)
+
+    def course_note_done(self, course_title: str, lecture_count: int,
+                         model: str):
+        with self._lock:
+            print(f"  [Course Note] Done: [{course_title}] "
+                  f"({lecture_count} lecture(s), model={model})", flush=True)
+
+    def course_note_unchanged(self, course_title: str):
+        with self._lock:
+            print(f"  [Course Note] Up to date for [{course_title}], "
+                  f"skipping.", flush=True)
+
+    def course_note_empty(self, course_title: str):
+        with self._lock:
+            print(f"  [Course Note] No summarized lectures for "
+                  f"[{course_title}], skipping.", flush=True)
+
+    def course_note_failed(self, course_title: str):
+        with self._lock:
+            print(f"  [Course Note] ERROR generating note for "
+                  f"[{course_title}]:", flush=True)
+
     def info(self, msg: str):
         """Generic info line — escape hatch for one-off messages."""
         with self._lock:

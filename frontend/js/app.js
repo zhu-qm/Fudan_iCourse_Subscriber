@@ -251,6 +251,7 @@ document.addEventListener("alpine:init", () => {
     courses: [], lectures: [],
     currentCourse: null, currentLecture: null,
     currentPptPages: [],
+    courseNote: null, noteGenerating: false,
     detailView: "summary",
     searchQuery: "", searchResults: [],
     searchCourseFilterQuery: "", searchSelectedCourseIds: [],
@@ -370,6 +371,13 @@ document.addEventListener("alpine:init", () => {
       else if (view === "lectures" && params.courseId) {
         this.currentCourse = this.courses.find(x => x.course_id === params.courseId) || { course_id: params.courseId, title: "...", teacher: "" };
         this.lectures = ICS.db.getLectures(params.courseId);
+        this.courseNote = ICS.db.getCourseNote(params.courseId);
+      }
+      else if (view === "note" && params.courseId) {
+        this.currentCourse = this.courses.find(x => String(x.course_id) === String(params.courseId))
+          || { course_id: params.courseId, title: "...", teacher: "" };
+        this.lectures = ICS.db.getLectures(params.courseId);
+        this.courseNote = ICS.db.getCourseNote(params.courseId);
       }
       else if (view === "detail" && params.subId) {
         this.currentLecture = ICS.db.getLecture(params.subId);
@@ -414,6 +422,111 @@ document.addEventListener("alpine:init", () => {
 
     openCourse(id) { this.navigate("lectures", { courseId: id }); },
     openLecture(id, detailView) { this.navigate("detail", { subId: id, detailView }); },
+    openNote() {
+      if (this.currentCourse) {
+        this.navigate("note", { courseId: this.currentCourse.course_id });
+      }
+    },
+
+    /* ── Course-wide exam review note ─────────────────────────────────── */
+    getSummaryLectureCount() {
+      return (this.lectures || []).filter(
+        (lec) => lec.summary && lec.summary.trim()
+      ).length;
+    },
+    noteIsStale() {
+      if (!this.courseNote) return false;
+      if ((this.courseNote.lecture_count || 0) < this.getSummaryLectureCount()) {
+        return true;
+      }
+      // If any lecture was re-processed after the note was generated, the
+      // note may not reflect the latest summaries.
+      var latest = "";
+      for (var i = 0; i < (this.lectures || []).length; i++) {
+        var p = this.lectures[i].processed_at || "";
+        if (p > latest) latest = p;
+      }
+      return !!(latest && this.courseNote.generated_at
+        && String(this.courseNote.generated_at) < latest);
+    },
+    _noteFilename() {
+      var title = (this.currentCourse && this.currentCourse.title) || "course";
+      var safe = String(title).replace(/[\\/:*?"<>|]+/g, "_").trim() || "course";
+      return safe + "_总复习笔记.md";
+    },
+    async regenerateCourseNote() {
+      if (this.noteGenerating) return;
+      var creds = _loadCreds();
+      if (!creds?.token) {
+        this._toast("未登录或 PAT 缺失", "error");
+        return;
+      }
+      var cid = this.currentCourse && this.currentCourse.course_id;
+      if (!cid) return;
+      this.noteGenerating = true;
+      try {
+        await ICS.github.triggerCourseNoteWorkflow(
+          this.repoOwner, this.repoName, "main", creds.token,
+          [String(cid)], true,
+        );
+        this._toast(
+          "已触发后台生成总复习笔记，完成后刷新页面查看（约 1-3 分钟）",
+          "success",
+        );
+      } catch (e) {
+        this._toast(e?.message || "触发失败", "error");
+      } finally {
+        this.noteGenerating = false;
+      }
+    },
+    async exportNoteToPdf() {
+      if (this.exportingPdf || !this.courseNote) return;
+      var creds = _loadCreds();
+      if (!creds?.token) {
+        this._toast("未登录或 PAT 缺失", "error");
+        return;
+      }
+      var cid = this.currentCourse && this.currentCourse.course_id;
+      if (!cid) return;
+      this.exportingPdf = true;
+      try {
+        await ICS.github.triggerExportWorkflow(
+          this.repoOwner, this.repoName, "main", creds.token,
+          String(cid), "PDF", "", true,
+        );
+        this._toast(
+          "已触发后台导出，PDF 将在 1-3 分钟内发送到 RECEIVER_EMAIL",
+          "success",
+        );
+      } catch (e) {
+        this._toast(e?.message || "导出失败", "error");
+      } finally {
+        this.exportingPdf = false;
+      }
+    },
+    async copyNoteMarkdown() {
+      if (!this.courseNote) return;
+      try {
+        await navigator.clipboard.writeText(this.courseNote.content || "");
+        this._toast("已复制总复习笔记 Markdown 到剪贴板", "success");
+      } catch (e) {
+        this._toast("复制失败：" + (e?.message || "unknown"), "error");
+      }
+    },
+    downloadNoteMarkdown() {
+      if (!this.courseNote) return;
+      var blob = new Blob([this.courseNote.content || ""], {
+        type: "text/markdown;charset=utf-8",
+      });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = this._noteFilename();
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 0);
+    },
 
     /* Prev/next within the current course's lecture list.  Lectures are
        ordered chronologically (parsed from sub_title; see db.js
@@ -701,7 +814,11 @@ document.addEventListener("alpine:init", () => {
 
     async refresh() {
       const c = _loadCreds();
-      if (c) { await this._loadDB(c); this._toast("Refreshed", "success"); }
+      if (!c) return;
+      const keepNote = this.view === "note" ? this.currentCourse?.course_id : null;
+      await this._loadDB(c);
+      if (keepNote) this._go("note", { courseId: keepNote });
+      this._toast("Refreshed", "success");
     },
 
     async testAndSave() {

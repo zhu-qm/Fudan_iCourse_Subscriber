@@ -154,6 +154,33 @@ def merge(local_path: str, remote_path: str):
                     WHERE excluded.last_seen_at > all_courses.last_seen_at
                 """)
 
+            # 7) course_notes (exam review notes): one row per course.  Take
+            #    the newer generation; remember the emailed state so an
+            #    already-sent note isn't re-sent after a merge.
+            has_course_notes = conn.execute(
+                "SELECT 1 FROM local.sqlite_master "
+                "WHERE type='table' AND name='course_notes'"
+            ).fetchone()
+            if has_course_notes:
+                conn.execute("""
+                    INSERT INTO main.course_notes
+                        (course_id, content, model, generated_at,
+                         lecture_count, source_hash, emailed_at)
+                    SELECT course_id, content, model, generated_at,
+                           lecture_count, source_hash, emailed_at
+                    FROM local.course_notes
+                    WHERE true
+                    ON CONFLICT(course_id) DO UPDATE SET
+                        content       = excluded.content,
+                        model         = excluded.model,
+                        generated_at  = excluded.generated_at,
+                        lecture_count = excluded.lecture_count,
+                        source_hash   = excluded.source_hash,
+                        emailed_at    = excluded.emailed_at
+                    WHERE excluded.generated_at > main.course_notes.generated_at
+                       OR main.course_notes.content IS NULL
+                """)
+
     finally:
         # Persist COURSE_IDS from the CI secret into the meta table so
         # the frontend can read the current subscription list from the

@@ -131,6 +131,8 @@ async function _attachShard(shardBytes) {
     _copyRows(shard, _db, "ppt_pages");
     _copyRows(shard, _db, "all_courses");
     if (shardTables["meta"]) _copyRows(shard, _db, "meta");
+    // Old shards predate the course-wide review note table.
+    if (shardTables["course_notes"]) _copyRows(shard, _db, "course_notes");
   } finally {
     shard.close();
   }
@@ -451,6 +453,23 @@ function _getMeta(key) {
   return rows.length ? rows[0].value : null;
 }
 
+function _getCourseNote(courseId) {
+  // Course-wide exam review note (Markdown with LaTeX), or null if none.
+  // Wrapped in try/catch so data shards from older backend versions (which
+  // lack the course_notes table) simply show "not generated yet".
+  try {
+    var rows = _queryAll(
+      "SELECT course_id, content, model, generated_at, lecture_count, " +
+      "source_hash, emailed_at FROM course_notes " +
+      "WHERE course_id = ? AND content IS NOT NULL AND TRIM(content) != ''",
+      [String(courseId)],
+    );
+    return rows.length ? rows[0] : null;
+  } catch (e) {
+    return null;
+  }
+}
+
 
 // The agent pins this reader for a turn so that a refresh can replace _db
 // without changing the data underneath an in-flight query.
@@ -534,4 +553,5 @@ window.ICS.db = {
   getCoursesByIds: _getCoursesByIds,
   getAllCoursesDepts: _getAllCoursesDepts,
   getMeta: _getMeta,
+  getCourseNote: _getCourseNote,
 };

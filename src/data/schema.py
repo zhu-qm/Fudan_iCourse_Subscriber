@@ -67,6 +67,20 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+-- ``course_notes`` holds the course-wide exam review note synthesized from
+-- all processed lecture summaries.  One row per course; ``content`` is
+-- Markdown with LaTeX formulas, regenerated from scratch whenever the set of
+-- lecture summaries changes (``source_hash`` detects that).
+CREATE TABLE IF NOT EXISTS course_notes (
+    course_id TEXT PRIMARY KEY,
+    content TEXT,
+    model TEXT,
+    generated_at TEXT,
+    lecture_count INTEGER DEFAULT 0,
+    source_hash TEXT,
+    emailed_at TEXT,
+    FOREIGN KEY (course_id) REFERENCES courses(course_id)
+);
 """
 
 # Columns added to ``lectures`` after the v1 schema shipped.  Existing DBs

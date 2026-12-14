@@ -1,0 +1,139 @@
+name: Generate Course Review Note
+
+on:
+  workflow_dispatch:
+    inputs:
+      course_ids:
+        description: "Course ID(s) to generate a review note for, comma-separated (e.g. 30004 or 30004,30005)"
+        required: true
+        type: string
+      force:
+        description: "Regenerate even if the stored note is already up to date"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  note:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install pycryptodome openai
+
+      - name: Fetch database from data branch
+        run: |
+          git fetch origin data --depth=1
+          mkdir -p data/sharded/shards
+          if git cat-file -e origin/data:data/icourse-index.enc 2>/dev/null; then
+            git show origin/data:data/icourse-index.enc > data/sharded/icourse-index.enc
+            shard_paths=$(git ls-tree -r --name-only origin/data | grep '^data/shards/' || true)
+            for path in $shard_paths; do
+              base=$(basename "$path")
+              git show "origin/data:$path" > "data/sharded/shards/$base"
+            done
+            python scripts/db_shard.py reassemble data/sharded data/icourse.db
+            echo "Reassembled sharded database."
+          else
+            echo "::error::No sharded database found on data branch."
+            exit 1
+          fi
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+
+      - name: Record database state
+        id: db-before
+        run: |
+          if [ -f data/icourse.db ]; then
+            echo "hash=$(md5sum data/icourse.db | cut -d' ' -f1)" >> $GITHUB_OUTPUT
+          else
+            echo "hash=none" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Generate course review note(s)
+        env:
+          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
+        run: |
+          eval "$(python scripts/provider_env.py)"
+          unset SECRETS_CONTEXT
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then FORCE_FLAG="--force"; fi
+          python -u scripts/generate_course_note.py \
+            --course-id "${{ inputs.course_ids }}" \
+            --db data/icourse.db $FORCE_FLAG
+
+      - name: Deploy database to data branch
+        if: always()
+        env:
+          STUID: ${{ secrets.STUID }}
+          UISPSW: ${{ secrets.UISPSW }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f data/icourse.db ]; then
+            echo "No database file, skipping."
+            exit 0
+          fi
+
+          AFTER=$(md5sum data/icourse.db | cut -d' ' -f1)
+          if [ "$AFTER" = "${{ steps.db-before.outputs.hash }}" ]; then
+            echo "Database unchanged, skipping commit."
+            exit 0
+          fi
+
+          # Pull the latest remote shards (a concurrent run may have written
+          # new data) and merge our local changes in before re-sharding.
+          git fetch origin data --depth=1 2>/dev/null || echo "No data branch yet."
+          DEPLOY_DB=data/icourse.db
+          if git rev-parse origin/data >/dev/null 2>&1 && \
+             git cat-file -e origin/data:data/icourse-index.enc 2>/dev/null; then
+            rm -rf data/remote_sharded
+            mkdir -p data/remote_sharded/shards
+            git show origin/data:data/icourse-index.enc > data/remote_sharded/icourse-index.enc
+            shard_paths=$(git ls-tree -r --name-only origin/data | grep '^data/shards/' || true)
+            for path in $shard_paths; do
+              base=$(basename "$path")
+              git show "origin/data:$path" > "data/remote_sharded/shards/$base"
+            done
+            python scripts/db_shard.py reassemble data/remote_sharded data/remote.db
+            echo "Merging local changes into latest remote..."
+            python scripts/merge_db.py data/icourse.db data/remote.db
+            DEPLOY_DB=data/remote.db
+          fi
+
+          rm -rf data/sharded_out
+          mkdir -p data/sharded_out
+          python scripts/db_shard.py shard "$DEPLOY_DB" data/sharded_out
+
+          rm -rf /tmp/db_deploy
+          mkdir -p /tmp/db_deploy/data/shards
+          cp data/sharded_out/icourse-index.enc /tmp/db_deploy/data/
+          cp data/sharded_out/shards/*.db.gz.enc /tmp/db_deploy/data/shards/
+          cd /tmp/db_deploy
+
+          git init -q
+          git checkout -q -b data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          git commit -q -m "chore: update course review note(s) ${{ inputs.course_ids }}"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
+          git push --force origin data
+
+  request-cleanup:
+    needs: note
+    if: ${{ always() }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/request-cleanup.yml

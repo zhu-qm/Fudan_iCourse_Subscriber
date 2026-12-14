@@ -17,6 +17,7 @@
 2. 检查这两门课是否有新的录播视频
 3. 如果有：提取音频 → 语音识别 → 提取 PPT 图片 → OCR 转写 → AI 生成课程笔记
 4. 将所有新课次的笔记汇总成**一封邮件**发送给你
+5. 当某门课有新笔记时，还会基于该课程**全部已处理课次的摘要**重新生成一份**课程总复习笔记**（按知识专题组织，含 LaTeX 公式、速查表与常见考法），随邮件一并发送，也可在前端查看和导出 PDF
 
 邮件包含专业排版的 Markdown 渲染内容（含 LaTeX 公式渲染）。如果老师提到了作业、考试、签到、组队等重要课程事项，会在笔记开头醒目标注。
 
@@ -106,6 +107,16 @@
 - **导出 PDF**：通过 GitHub Actions 触发导出工作流，生成格式化课程笔记 PDF 并邮件发送
 
 > 前端页面需要你手动在 GitHub Pages 设置中开启（Settings → Pages → Source → GitHub Actions），然后触发一次 Deploy Frontend workflow 即可部署。
+
+## 课程总复习笔记（期末复习 / 开卷考试）
+
+除了每节课的单独笔记，程序还可以为每门课生成一份**汇总全课程的总复习笔记**：
+
+- **内容**：基于该课程当前全部已处理课次的摘要，按知识专题（而非课次顺序）重新组织，覆盖关键概念、人物/事件/时间线、核心公式与适用条件、对比速查表、易混点与常见考法；数学公式使用 LaTeX（前端用 KaTeX 渲染，邮件/PDF 用本地 MathJax 渲染为图片）。
+- **自动更新**：每天的 `iCourse Check` 运行中，凡是有新课次摘要产出的课程，会自动重新生成总笔记并随当次汇总邮件发送。内容较长时会自动分块 map-reduce，可通过 `COURSE_NOTE_CHUNK_CHARS`（默认 36000）、`COURSE_NOTE_FINAL_INPUT_CHARS`（默认 60000）、`COURSE_NOTE_TIMEOUT`（默认 600 秒）调整，或设置 `COURSE_NOTE_ENABLED=0` 关闭自动生成。
+- **前端查看**：进入课程页后点击顶部「课程总复习笔记」卡片即可查看；支持**复制 Markdown**、**下载 .md**、通过 `export.yml` **导出 PDF 到邮箱**，以及点击「重新生成」手动触发。
+- **手动生成**：在 Actions 中运行 **Generate Course Review Note** workflow（`course_note.yml`），输入课程 ID 即可；勾选 `force` 可忽略已是最新的判断强制重算。对应的命令行脚本为 `scripts/generate_course_note.py --course-id <ID>`。
+- 总笔记保存在加密分片数据库的新表 `course_notes` 中；在 `export.yml` 中勾选 `note_only` 或使用 `scripts/export_course.py --note-only` 可单独导出总笔记。
 
 > [!TIP]
 >

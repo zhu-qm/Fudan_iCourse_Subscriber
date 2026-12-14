@@ -79,11 +79,16 @@ jobs:
                 sqlite3 data/icourse.db "DELETE FROM courses WHERE course_id='$cid'"
                 echo "  Course $cid removed (no lectures left)"
               fi
+              # The review note was derived from all lectures, including the
+              # deleted one — drop it so deleted content cannot linger.
+              sqlite3 data/icourse.db "DELETE FROM course_notes WHERE course_id='$cid'"
+              echo "  Course review note for $cid cleared (will be regenerated)"
             else
               echo "Deleting entire course $cid..."
               count=$(sqlite3 data/icourse.db "SELECT COUNT(*) FROM lectures WHERE course_id='$cid'")
               sqlite3 data/icourse.db "DELETE FROM ppt_pages WHERE sub_id IN (SELECT sub_id FROM lectures WHERE course_id='$cid')"
               sqlite3 data/icourse.db "DELETE FROM lectures WHERE course_id='$cid'"
+              sqlite3 data/icourse.db "DELETE FROM course_notes WHERE course_id='$cid'"
               sqlite3 data/icourse.db "DELETE FROM courses WHERE course_id='$cid'"
               echo "  Removed $count lecture(s) for course $cid"
             fi

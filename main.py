@@ -24,6 +24,7 @@ from src.pipeline.lecture_runner import LectureRunner
 from src.runtime.reporter import Reporter
 from src.runtime.scheduler import Scheduler
 from src.ai.summarizer import Summarizer
+from src.ai.course_note import CourseNoteGenerator
 from src.ai.transcriber import Transcriber
 from src.api.webvpn import SecondFactorError, WebVPNSession
 
@@ -183,6 +184,7 @@ def _drive_lectures(client: ICourseClient, db: Database,
             if summary:
                 email_items.append({
                     "sub_id": sub_id,
+                    "course_id": course_id,
                     "course_title": course_title,
                     "sub_title": lecture.get("sub_title", sub_id),
                     "date": lecture.get("date", ""),
@@ -199,9 +201,52 @@ def _drive_lectures(client: ICourseClient, db: Database,
             scheduler.audio_downloader.release(sub_id)
 
 
+def _generate_course_notes(db: Database, summarizer: Summarizer | None,
+                           reporter: Reporter,
+                           course_ids: list[str]) -> list[dict]:
+    """Regenerate the course-wide exam review note for every course that
+    produced new lecture summaries in this run.
+
+    The generator itself skips the LLM call when the stored note's
+    ``source_hash`` already matches the course's lecture summaries.  Failures
+    are logged per course and never abort the run or the email.
+    """
+    notes: list[dict] = []
+    if not (config.COURSE_NOTE_ENABLED and summarizer and course_ids):
+        return notes
+    generator = CourseNoteGenerator(summarizer)
+    for course_id in course_ids:
+        course = db.get_course(course_id) or {}
+        course_title = course.get("title") or str(course_id)
+        reporter.course_note_start(course_title)
+        try:
+            outcome = generator.generate(
+                db, course_id, course_title=course_title,
+            )
+        except Exception:
+            reporter.course_note_failed(course_title)
+            traceback.print_exc()
+            continue
+        if outcome.status == "generated" and outcome.note:
+            note = dict(outcome.note)
+            note["course_title"] = course_title
+            notes.append(note)
+            reporter.course_note_done(
+                course_title,
+                note.get("lecture_count") or 0,
+                note.get("model") or "",
+            )
+        elif outcome.status == "unchanged":
+            reporter.course_note_unchanged(course_title)
+        else:
+            reporter.course_note_empty(course_title)
+    return notes
+
+
 def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
-                email_items: list) -> None:
-    """Append any previously-processed-but-unsent lectures, then send."""
+                email_items: list,
+                course_notes: list | None = None) -> None:
+    """Append any previously-processed-but-unsent lectures/notes, then send."""
     unsent = db.get_unsent_lectures()
     if unsent:
         seen_sub_ids = {item["sub_id"] for item in email_items}
@@ -209,6 +254,7 @@ def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
             if row["sub_id"] not in seen_sub_ids:
                 email_items.append({
                     "sub_id": row["sub_id"],
+                    "course_id": row["course_id"],
                     "course_title": row["course_title"],
                     "sub_title": row["sub_title"],
                     "date": row["date"],
@@ -216,12 +262,31 @@ def _send_email(emailer: Emailer | None, db: Database, reporter: Reporter,
                 })
         reporter.email_recovered_unsent(len(unsent))
 
-    if not (emailer and email_items):
+    # Course-wide review notes: freshly generated ones plus any stored note
+    # that has not been emailed yet (e.g. a previous email send failed).
+    notes_by_course: dict[str, dict] = {}
+    for note in (course_notes or []):
+        notes_by_course[str(note["course_id"])] = note
+    recovered_notes = 0
+    for row in db.get_unsent_course_notes():
+        cid = str(row["course_id"])
+        if cid not in notes_by_course:
+            notes_by_course[cid] = row
+            recovered_notes += 1
+    notes = list(notes_by_course.values())
+    if recovered_notes:
+        reporter.email_recovered_notes(recovered_notes)
+
+    if not (emailer and (email_items or notes)):
         return
     try:
-        reporter.email_summary(len(email_items))
-        if emailer.send(email_items):
+        if email_items:
+            reporter.email_summary(len(email_items))
+        if notes:
+            reporter.email_notes_summary(len(notes))
+        if emailer.send(email_items, course_notes=notes):
             db.mark_emailed_batch([item["sub_id"] for item in email_items])
+            db.mark_course_notes_emailed(list(notes_by_course.keys()))
         else:
             reporter.email_failed()
     except Exception:
@@ -338,7 +403,17 @@ def run():
     finally:
         scheduler.shutdown()
 
-    _send_email(emailer, db, reporter, email_items)
+    # Courses that produced new lecture summaries in this run get their
+    # course-wide exam review note regenerated (one LLM workflow per course).
+    note_course_ids = list(dict.fromkeys(
+        str(item["course_id"]) for item in email_items
+        if item.get("course_id")
+    ))
+    course_notes = _generate_course_notes(
+        db, summarizer, reporter, note_course_ids,
+    )
+
+    _send_email(emailer, db, reporter, email_items, course_notes)
     reporter.run_footer()
 
 

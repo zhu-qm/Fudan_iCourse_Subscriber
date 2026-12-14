@@ -372,19 +372,22 @@ def _build_shard_db(source_db: str, course_ids: list[str],
                 (row["course_id"], row["title"], row["teacher"]),
             )
 
-        for table in ("lectures", "ppt_pages"):
-            if table == "lectures":
-                rows = src.execute(
-                    f"SELECT * FROM lectures WHERE course_id IN ({placeholders})",
-                    course_ids,
-                ).fetchall()
-            else:
-                rows = src.execute(
-                    f"""SELECT pp.* FROM ppt_pages pp
+        source_tables = {
+            r[0] for r in src.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        table_queries = {
+            "lectures": f"SELECT * FROM lectures WHERE course_id IN ({placeholders})",
+            "ppt_pages": f"""SELECT pp.* FROM ppt_pages pp
                         JOIN lectures l ON pp.sub_id = l.sub_id
                         WHERE l.course_id IN ({placeholders})""",
-                    course_ids,
-                ).fetchall()
+            "course_notes": f"SELECT * FROM course_notes WHERE course_id IN ({placeholders})",
+        }
+        for table, query in table_queries.items():
+            if table not in source_tables:
+                continue
+            rows = src.execute(query, course_ids).fetchall()
             if not rows:
                 continue
             cols = list(rows[0].keys())
@@ -539,6 +542,8 @@ def _migrate_shard_schema(target: sqlite3.Connection) -> None:
             "(key TEXT PRIMARY KEY, value TEXT)"
         )
 
+    # course_notes columns are never renamed/removed, so there is no
+    # per-column migration list for it.
     for table in ("lectures", "ppt_pages", "courses", "all_courses", "meta"):
         main_cols = {
             row[1] for row in target.execute(
@@ -632,6 +637,19 @@ def reassemble_database(
                         "INSERT OR IGNORE INTO main.meta "
                         "SELECT * FROM shard.meta"
                     )
+                    shard_tables = {
+                        r[0] for r in target.execute(
+                            "SELECT name FROM shard.sqlite_master "
+                            "WHERE type='table'"
+                        ).fetchall()
+                    }
+                    # Old shards predate ``course_notes``; skip the copy when
+                    # the table is absent instead of failing the reassembly.
+                    if "course_notes" in shard_tables:
+                        target.execute(
+                            "INSERT OR IGNORE INTO main.course_notes "
+                            "SELECT * FROM shard.course_notes"
+                        )
                     target.commit()
                 finally:
                     target.execute("DETACH DATABASE shard")

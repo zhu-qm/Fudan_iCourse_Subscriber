@@ -287,7 +287,7 @@ async function _triggerDeleteWorkflow(owner, repo, ref, token, courseIds, subIds
 }
 
 async function _triggerExportWorkflow(
-  owner, repo, ref, token, courseId, exportType, subIds
+  owner, repo, ref, token, courseId, exportType, subIds, noteOnly
 ) {
   // Fires the existing .github/workflows/export.yml workflow_dispatch.
   // The workflow runs scripts/export_course.py (WeasyPrint) and emails
@@ -302,6 +302,7 @@ async function _triggerExportWorkflow(
       course_id: String(courseId),
       export_type: exportType || "PDF",
       sub_ids: subIds || "",
+      note_only: noteOnly ? "true" : "false",
     },
   };
   const res = await fetch(url, {
@@ -327,6 +328,44 @@ async function _triggerExportWorkflow(
   throw new Error(`GitHub API error ${res.status}: ${body}`);
 }
 
+async function _triggerCourseNoteWorkflow(owner, repo, ref, token,
+                                          courseIds, force) {
+  // Fires .github/workflows/course_note.yml workflow_dispatch, which loads
+  // the encrypted database, regenerates the course-wide exam review note
+  // and pushes the updated shards back to the data branch.
+  const url = `${_GH_API}/repos/${owner}/${repo}/actions/workflows/course_note.yml/dispatches`;
+  const ids = (Array.isArray(courseIds) ? courseIds : [])
+    .map(String).map((s) => s.trim()).filter(Boolean).join(",");
+  if (!ids) throw new Error("课程 ID 为空");
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { ..._ghHeaders(token), "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ref: ref || "main",
+      inputs: {
+        course_ids: ids,
+        force: force ? "true" : "false",
+      },
+    }),
+  });
+  if (res.status === 204) return;
+  const body = await res.text();
+  if (res.status === 403 || res.status === 404) {
+    throw new Error(
+      "无法触发总笔记生成 workflow。请确认你的 GitHub PAT 已开启 " +
+      "Actions: Read and write 权限，且 course_note.yml 存在于指定分支。" +
+      `服务端返回：${res.status} ${body}`
+    );
+  }
+  if (res.status === 422) {
+    throw new Error(
+      "触发失败 (422)：通常是 inputs 不匹配 workflow 定义，或 course_note.yml " +
+      `不存在于指定分支 '${ref || "main"}'。服务端返回：${body}`
+    );
+  }
+  throw new Error(`GitHub API error ${res.status}: ${body}`);
+}
+
 window.ICS.github = {
   detectRepo: _detectRepo,
   getLatestCommitSha: _getLatestCommitSha,
@@ -335,6 +374,7 @@ window.ICS.github = {
   triggerExportWorkflow: _triggerExportWorkflow,
   triggerDeleteWorkflow: _triggerDeleteWorkflow,
   triggerSingleRunWorkflow: _triggerSingleRunWorkflow,
+  triggerCourseNoteWorkflow: _triggerCourseNoteWorkflow,
   getRepoPublicKey: _getRepoPublicKey,
   putRepoSecret: _putRepoSecret,
   setCourseIdsSecret: _setCourseIdsSecret,

@@ -304,8 +304,10 @@ class Emailer:
         self.password = config.SMTP_PASSWORD
         self.receiver = config.RECEIVER_EMAIL
 
-    def send(self, items: list[dict]) -> bool:
-        """Send a single email containing all lecture summaries.
+    def send(self, items: list[dict],
+             course_notes: list[dict] | None = None) -> bool:
+        """Send a single email containing all lecture summaries and any
+        course-wide exam review notes.
 
         LaTeX formulas are rendered as PNG images and embedded directly into
         the email via CID attachments, so they display on all clients
@@ -319,25 +321,47 @@ class Emailer:
                                PPT-aware format replacing an older v1 summary).
                                Adds an "（含 PPT 识别·更新）" subject suffix and
                                an inline 更新 badge per affected lecture.
+            course_notes: Optional list of course review note dicts, each
+                   with keys: course_id, course_title, content, generated_at,
+                   lecture_count, model.
 
         Returns:
             True if email was sent successfully, False otherwise.
         """
-        if not items:
+        items = items or []
+        notes = course_notes or []
+        if not items and not notes:
             return True
 
         any_update = any(item.get("is_update") for item in items)
 
-        # Group by course (preserve insertion order)
+        # Group lectures by course (preserve insertion order)
         courses: OrderedDict[str, list[dict]] = OrderedDict()
         for item in items:
             courses.setdefault(item["course_title"], []).append(item)
 
+        # Group review notes by course title, and make sure note-only
+        # courses also get a section.
+        notes_by_title: OrderedDict[str, list[dict]] = OrderedDict()
+        for note in notes:
+            title = note.get("course_title") or note.get("course_id") or ""
+            notes_by_title.setdefault(title, []).append(note)
+            if title not in courses:
+                courses[title] = []
+
         # Subject
-        parts = [f"{ct} ({len(lecs)})" for ct, lecs in courses.items()]
+        parts = [
+            f"{ct} ({len(lecs)})" if lecs else ct
+            for ct, lecs in courses.items()
+        ]
         subject = f"[FiCS] {', '.join(parts)}"
+        flags = []
         if any_update:
-            subject += "（含 PPT 识别·更新）"
+            flags.append("含 PPT 识别·更新")
+        if notes:
+            flags.append("含总复习笔记")
+        if flags:
+            subject += "（" + "；".join(flags) + "）"
 
         # Plain text (Markdown as-is, readable without rendering)
         plain_sections = []
@@ -345,6 +369,13 @@ class Emailer:
             plain_sections.append(f"{'=' * 40}")
             plain_sections.append(f"课程：{course_title}")
             plain_sections.append(f"{'=' * 40}")
+            for note in notes_by_title.get(course_title, []):
+                meta = note.get("generated_at") or ""
+                plain_sections.append(
+                    f"\n---------- 课程总复习笔记"
+                    f"{'（生成于 ' + meta + '）' if meta else ''} ----------\n"
+                )
+                plain_sections.append(note.get("content") or "")
             for lec in lectures:
                 tag = "[更新] " if lec.get("is_update") else ""
                 plain_sections.append(
@@ -363,11 +394,19 @@ class Emailer:
         }
 
         # Build table of contents
-        toc_items = [
-            f'<li><a href="#{anchor}" style="color:#3498db;text-decoration:none;">'
-            f"{escape(course_title)}</a></li>"
-            for course_title, anchor in course_anchors.items()
-        ]
+        toc_items = []
+        for course_title, anchor in course_anchors.items():
+            entry = (
+                f'<a href="#{anchor}" style="color:#3498db;'
+                f'text-decoration:none;">{escape(course_title)}</a>'
+            )
+            if notes_by_title.get(course_title):
+                entry += (
+                    f' <a href="#{anchor}-note" style="color:#1f4e79;'
+                    f'text-decoration:none;font-size:13px;">'
+                    f'（课程总复习笔记）</a>'
+                )
+            toc_items.append(f"<li>{entry}</li>")
         toc_html = (
             '<nav style="background:#f8f9fa;border:1px solid #e0e0e0;'
             'border-radius:6px;padding:16px 20px;margin-bottom:28px;">'
@@ -387,6 +426,32 @@ class Emailer:
         for course_title, lectures in courses.items():
             anchor = course_anchors[course_title]
             body_parts.append(f'<h2 id="{anchor}">{escape(course_title)}</h2>')
+            for note in notes_by_title.get(course_title, []):
+                meta_parts = []
+                if note.get("lecture_count"):
+                    meta_parts.append(
+                        f"基于 {int(note['lecture_count'])} 次课整理"
+                    )
+                if note.get("generated_at"):
+                    meta_parts.append(
+                        f"生成于 {escape(str(note['generated_at']))}"
+                    )
+                meta_html = (
+                    f"<small>({' · '.join(meta_parts)})</small>"
+                    if meta_parts else ""
+                )
+                body_parts.append(
+                    f'<div id="{anchor}-note" style="background:#f3f8ff;'
+                    f'border:1px solid #bcd8f5;border-radius:8px;'
+                    f'padding:4px 20px 16px;margin:16px 0 26px;">'
+                    f'<h3 style="color:#1f4e79;margin-top:16px;">'
+                    f'📘 课程总复习笔记 {meta_html}</h3>'
+                )
+                body_parts.append(
+                    _md_to_html(note.get("content") or "",
+                                cid_images=cid_images)
+                )
+                body_parts.append("</div>")
             for lec in lectures:
                 badge = update_badge if lec.get("is_update") else ""
                 body_parts.append(

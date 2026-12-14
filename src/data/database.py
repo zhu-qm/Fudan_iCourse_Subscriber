@@ -413,6 +413,96 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def get_course(self, course_id: str) -> dict | None:
+        """Get a single course row by course_id."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM courses WHERE course_id = ?", (course_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    # ── Course-wide exam review notes ────────────────────────────────────
+
+    def get_course_summaries(self, course_id: str) -> list[dict]:
+        """Processed lectures of a course that have a non-empty summary.
+
+        Ordered by date then sub_id; callers that care about lecture periods
+        can re-sort with the sub_title parser (see course_note).
+        """
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT sub_id, sub_title, date, summary, processed_at
+                   FROM lectures
+                   WHERE course_id = ?
+                     AND summary IS NOT NULL
+                     AND TRIM(summary) != ''""",
+                (course_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_course_note(self, course_id: str) -> dict | None:
+        """Return the stored course review note row, or None."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM course_notes WHERE course_id = ?",
+                (course_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_course_note(self, course_id: str, content: str, model: str,
+                           generated_at: str, lecture_count: int,
+                           source_hash: str):
+        """Insert or replace a course review note.
+
+        A regenerated note resets ``emailed_at`` so the next successful email
+        includes the updated version.
+        """
+        with self._lock, self.conn:
+            self.conn.execute(
+                """INSERT INTO course_notes
+                       (course_id, content, model, generated_at,
+                        lecture_count, source_hash, emailed_at)
+                   VALUES (?, ?, ?, ?, ?, ?, NULL)
+                   ON CONFLICT(course_id) DO UPDATE SET
+                       content=excluded.content,
+                       model=excluded.model,
+                       generated_at=excluded.generated_at,
+                       lecture_count=excluded.lecture_count,
+                       source_hash=excluded.source_hash,
+                       emailed_at=NULL""",
+                (course_id, content, model, generated_at,
+                 lecture_count, source_hash),
+            )
+
+    def delete_course_note(self, course_id: str):
+        with self._lock, self.conn:
+            self.conn.execute(
+                "DELETE FROM course_notes WHERE course_id = ?", (course_id,),
+            )
+
+    def get_unsent_course_notes(self) -> list[dict]:
+        """Course notes that exist but have not been emailed yet."""
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT n.*, c.title AS course_title, c.teacher
+                   FROM course_notes n
+                   JOIN courses c ON n.course_id = c.course_id
+                   WHERE n.emailed_at IS NULL
+                     AND n.content IS NOT NULL
+                     AND TRIM(n.content) != ''""",
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_course_notes_emailed(self, course_ids: list[str]):
+        if not course_ids:
+            return
+        now = datetime.now().isoformat()
+        with self._lock, self.conn:
+            self.conn.executemany(
+                "UPDATE course_notes SET emailed_at = ? WHERE course_id = ?",
+                [(now, cid) for cid in course_ids],
+            )
+
     def sync_dates_from_sub(self) -> int:
         """Fix date rows where the stored value is wrong or badly formatted.
 

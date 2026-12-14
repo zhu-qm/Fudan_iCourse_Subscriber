@@ -20,6 +20,11 @@ on:
         required: false
         type: string
         default: ""
+      note_only:
+        description: "Export only the course-wide exam review note instead of lecture summaries"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -145,6 +150,7 @@ jobs:
           RECEIVER_EMAIL: ${{ secrets.RECEIVER_EMAIL }}
           EXPORT_COURSE_ID: ${{ inputs.course_id }}
           EXPORT_SUB_IDS: ${{ inputs.sub_ids }}
+          NOTE_ONLY: ${{ inputs.note_only && '1' || '' }}
         run: |
           case "${{ inputs.export_type }}" in
             "HTML")
@@ -157,10 +163,12 @@ jobs:
               EXPORT_FLAG="--md"
               ;;
           esac
-          if [ -n "$EXPORT_SUB_IDS" ]; then
-            python scripts/export_course.py --course-id "$EXPORT_COURSE_ID" --sub-ids "$EXPORT_SUB_IDS" $EXPORT_FLAG
+          EXTRA_FLAG=""
+          if [ -n "$NOTE_ONLY" ]; then EXTRA_FLAG="--note-only"; fi
+          if [ -n "$EXPORT_SUB_IDS" ] && [ -z "$NOTE_ONLY" ]; then
+            python scripts/export_course.py --course-id "$EXPORT_COURSE_ID" --sub-ids "$EXPORT_SUB_IDS" $EXPORT_FLAG $EXTRA_FLAG
           else
-            python scripts/export_course.py --course-id "$EXPORT_COURSE_ID" $EXPORT_FLAG
+            python scripts/export_course.py --course-id "$EXPORT_COURSE_ID" $EXPORT_FLAG $EXTRA_FLAG
           fi
 
   request-cleanup:

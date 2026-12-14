@@ -13,6 +13,10 @@ Options:
                   frontend "导出" dialog to honour per-lecture selection.
     --pdf         Convert summaries to PDF and send as attachment.
                   Without this flag the summaries are sent as HTML emails.
+    --md          Export as Markdown attachment.
+    --note-only   Export only the course-wide exam review note.
+    --include-note
+                  Prepend the course review note before the lecture summaries.
     --db          Database path (default: data/icourse.db).
 
 When multiple course IDs are given:
@@ -51,7 +55,8 @@ _PDF_LATEX_CSS = (
 
 
 def _build_html(course_title: str, teacher: str, lectures: list[dict],
-                pdf: bool = False, cid_images: dict | None = None) -> str:
+                pdf: bool = False, cid_images: dict | None = None,
+                note: dict | None = None) -> str:
     """Build a complete styled HTML document from course summaries.
 
     Args:
@@ -59,12 +64,28 @@ def _build_html(course_title: str, teacher: str, lectures: list[dict],
                     embedded via CID references.  The dict is populated with
                     ``{cid_name: png_bytes}`` entries for the caller to attach
                     to the MIME message.
+        note: Optional course review note row (``content``, ``generated_at``,
+              ``lecture_count``, ...).  Rendered before the lecture summaries.
     """
     body_parts = [
         f"<h1>{escape(course_title)}</h1>",
         f"<p>任课教师：{escape(teacher)}</p>",
         "<hr>",
     ]
+    if note is not None:
+        meta_parts = []
+        if note.get("lecture_count"):
+            meta_parts.append(f"基于 {int(note['lecture_count'])} 次课整理")
+        if note.get("generated_at"):
+            meta_parts.append(f"生成于 {escape(str(note['generated_at']))}")
+        meta_html = (
+            f" <small>({' · '.join(meta_parts)})</small>" if meta_parts else ""
+        )
+        body_parts.append(f"<h2>课程总复习笔记{meta_html}</h2>")
+        body_parts.append(
+            _md_to_html(note.get("content") or "", cid_images=cid_images)
+        )
+        body_parts.append("<hr>")
     for lec in lectures:
         body_parts.append(
             f"<h2>{escape(lec['sub_title'])} "
@@ -84,13 +105,18 @@ def _build_html(course_title: str, teacher: str, lectures: list[dict],
     )
 
 
-def _build_plain(course_title: str, teacher: str, lectures: list[dict]) -> str:
+def _build_plain(course_title: str, teacher: str, lectures: list[dict],
+                 note: dict | None = None) -> str:
     """Build a plain-text version of the summaries."""
     parts = [
         f"# 课程：{course_title}",
         f"任课教师：{teacher}",
         # "=" * 40,
     ]
+    if note is not None:
+        meta = note.get("generated_at") or ""
+        parts.append(f"## 课程总复习笔记{f'（生成于 {meta}）' if meta else ''}")
+        parts.append(note.get("content") or "")
     for lec in lectures:
         # parts.append(f"\n{'─' * 40}")
         parts.append(f"## {lec['sub_title']} ({lec['date']})")
@@ -227,6 +253,57 @@ def _query_course(db: Database, course_id: str,
     return course_title, teacher, lectures
 
 
+def _query_course_note(db: Database, course_id: str
+                       ) -> tuple[str, str, dict] | None:
+    """Return ``(course_title, teacher, note_row)`` for *course_id*.
+
+    Returns None if the course is missing or has no generated review note.
+    """
+    course = db.conn.execute(
+        "SELECT * FROM courses WHERE course_id = ?", (course_id,)
+    ).fetchone()
+    if not course:
+        print(f"Course {course_id} not found in database – skipping.")
+        return None
+    try:
+        row = db.conn.execute(
+            """SELECT * FROM course_notes
+               WHERE course_id = ? AND content IS NOT NULL
+                 AND TRIM(content) != ''""",
+            (course_id,),
+        ).fetchone()
+    except Exception:
+        row = None
+    if not row:
+        print(f"No review note found for course {course_id} "
+              f"({course['title']}) – skipping.")
+        return None
+    print(f"Found review note for {course['title']} "
+          f"({len(row['content'])} chars).")
+    return course["title"], course["teacher"], dict(row)
+
+
+def _load_export(db: Database, course_id: str, sub_ids: list[str] | None,
+                 *, note_only: bool, include_note: bool):
+    """Load (course_title, teacher, lectures, note) according to export mode."""
+    if note_only:
+        result = _query_course_note(db, course_id)
+        if result is None:
+            return None
+        course_title, teacher, note = result
+        return course_title, teacher, [], note
+    result = _query_course(db, course_id, sub_ids=sub_ids)
+    if result is None:
+        return None
+    course_title, teacher, lectures = result
+    note = None
+    if include_note:
+        note_result = _query_course_note(db, course_id)
+        if note_result is not None:
+            note = note_result[2]
+    return course_title, teacher, lectures, note
+
+
 def main():
     parser = argparse.ArgumentParser(description="Export course summaries.")
     parser.add_argument(
@@ -250,6 +327,16 @@ def main():
         help="Export as Markdown attachment instead of HTML email (experimental)",
     )
     parser.add_argument(
+        "--note-only",
+        action="store_true",
+        help="Export only the course-wide exam review note",
+    )
+    parser.add_argument(
+        "--include-note",
+        action="store_true",
+        help="Prepend the course-wide exam review note to the lecture summaries",
+    )
+    parser.add_argument(
         "--db", default="data/icourse.db",
         help="Database path (default: data/icourse.db)",
     )
@@ -269,12 +356,16 @@ def main():
 
     # Parse optional sub_ids filter
     sub_ids = [s.strip() for s in args.sub_ids.split(",") if s.strip()] or None
-    if sub_ids:
+    if sub_ids and not args.note_only:
         print(f"Filtering to {len(sub_ids)} sub_id(s): {', '.join(sub_ids)}")
 
     if not config.SMTP_EMAIL or not config.SMTP_PASSWORD or not config.RECEIVER_EMAIL:
         print("Email configuration incomplete. Set SMTP_EMAIL, SMTP_PASSWORD, RECEIVER_EMAIL.")
         sys.exit(1)
+
+    note_only = args.note_only
+    include_note = args.include_note
+    export_label = "课程总复习笔记" if note_only else "课程摘要导出"
 
     if args.pdf:
         try:
@@ -287,24 +378,27 @@ def main():
         attachments: list[tuple[bytes, str]] = []
         titles: list[str] = []
         for cid in course_ids:
-            result = _query_course(db, cid, sub_ids=sub_ids)
-            if result is None:
+            loaded = _load_export(db, cid, sub_ids=sub_ids,
+                                  note_only=note_only, include_note=include_note)
+            if loaded is None:
                 continue
-            course_title, teacher, lectures = result
+            course_title, teacher, lectures, note = loaded
             titles.append(course_title)
 
-            html = _build_html(course_title, teacher, lectures, pdf=True)
+            html = _build_html(course_title, teacher, lectures, pdf=True,
+                               note=note)
             print(f"Generating PDF for {course_title}...")
             pdf_bytes = weasyprint.HTML(string=html).write_pdf()
-            filename = f"{_safe_filename(course_title)}_summaries.pdf"
+            suffix = "review_note" if note_only else "summaries"
+            filename = f"{_safe_filename(course_title)}_{suffix}.pdf"
             attachments.append((pdf_bytes, filename))
             print(f"  PDF ready ({len(pdf_bytes)} bytes): {filename}")
 
         if not attachments:
-            print("No courses with summaries found – nothing to send.")
+            print("No courses with content found – nothing to send.")
             sys.exit(0)
 
-        subject = "[iCourse 课程摘要导出] " + ", ".join(titles)
+        subject = f"[iCourse {export_label}] " + ", ".join(titles)
         total_bytes = sum(len(b) for b, _ in attachments)
         print(f"Sending email with {len(attachments)} PDF(s) ({total_bytes} bytes)...")
         _send_pdf_email(subject, attachments)
@@ -315,23 +409,26 @@ def main():
         attachments: list[tuple[bytes, str]] = []
         titles: list[str] = []
         for cid in course_ids:
-            result = _query_course(db, cid, sub_ids=sub_ids)
-            if result is None:
+            loaded = _load_export(db, cid, sub_ids=sub_ids,
+                                  note_only=note_only, include_note=include_note)
+            if loaded is None:
                 continue
-            course_title, teacher, lectures = result
+            course_title, teacher, lectures, note = loaded
             titles.append(course_title)
 
-            markdown:str = _build_plain(course_title, teacher, lectures)
+            markdown: str = _build_plain(course_title, teacher, lectures,
+                                         note=note)
             markdown_bytes = markdown.encode("utf-8")
-            filename = f"{_safe_filename(course_title)}_summaries.md"
+            suffix = "review_note" if note_only else "summaries"
+            filename = f"{_safe_filename(course_title)}_{suffix}.md"
             attachments.append((markdown_bytes, filename))
             print(f"  Markdown ready ({len(markdown_bytes)} bytes): {filename}")
 
         if not attachments:
-            print("No courses with summaries found – nothing to send.")
+            print("No courses with content found – nothing to send.")
             sys.exit(0)
 
-        subject = "[iCourse 课程摘要导出] " + ", ".join(titles)
+        subject = f"[iCourse {export_label}] " + ", ".join(titles)
         total_bytes = sum(len(b) for b, _ in attachments)
         print(f"Sending email with {len(attachments)} MD(s) ({total_bytes} bytes)...")
         _send_md_email(subject, attachments)
@@ -341,16 +438,17 @@ def main():
         # Email mode: one CID-embedded HTML email per course
         sent = 0
         for cid in course_ids:
-            result = _query_course(db, cid, sub_ids=sub_ids)
-            if result is None:
+            loaded = _load_export(db, cid, sub_ids=sub_ids,
+                                  note_only=note_only, include_note=include_note)
+            if loaded is None:
                 continue
-            course_title, teacher, lectures = result
+            course_title, teacher, lectures, note = loaded
 
             cid_images: dict[str, bytes] = {}
             html = _build_html(course_title, teacher, lectures,
-                               cid_images=cid_images)
-            plain = _build_plain(course_title, teacher, lectures)
-            subject = f"[iCourse 课程摘要导出] {course_title}"
+                               cid_images=cid_images, note=note)
+            plain = _build_plain(course_title, teacher, lectures, note=note)
+            subject = f"[iCourse {export_label}] {course_title}"
 
             print(f"Sending HTML email for {course_title}...")
             if cid_images:
@@ -360,7 +458,7 @@ def main():
             sent += 1
 
         if sent == 0:
-            print("No courses with summaries found – nothing to send.")
+            print("No courses with content found – nothing to send.")
             sys.exit(0)
 
 
