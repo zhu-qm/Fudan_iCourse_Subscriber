@@ -1,0 +1,24 @@
+# Normalize line endings: keep LF in the repository and in working trees on
+# every platform (including Windows with core.autocrlf=true).  Without this,
+# Git warns "LF will be replaced by CRLF" whenever LF files are staged.
+* text=auto eol=lf
+
+# Binary assets — never apply line-ending conversion.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.ttc binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.pdf binary
+*.onnx binary
+*.mp4 binary
+*.wav binary
+*.mp3 binary
+*.gz binary
+*.zip binary
