@@ -125,12 +125,14 @@ function _formatTimestamp(seconds) {
   return pad(m) + ":" + pad(s);
 }
 
-/* Three-state detail view: summary → transcript → ppt → summary.
+/* Four-state detail view: summary → review → transcript → ppt → summary.
    The button label always shows the *next* state so the user can read it
-   as an action ("切换到转录"). */
-const _DETAIL_VIEW_CYCLE = ["summary", "transcript", "ppt"];
+   as an action ("切换到转录").  Direct tab buttons are also shown at the top
+   of the detail view. */
+const _DETAIL_VIEW_CYCLE = ["summary", "review", "transcript", "ppt"];
 const _DETAIL_VIEW_LABEL = {
   summary: "摘要",
+  review: "复习",
   transcript: "转录",
   ppt: "PPT 识别",
 };
@@ -452,7 +454,7 @@ document.addEventListener("alpine:init", () => {
     _noteFilename() {
       var title = (this.currentCourse && this.currentCourse.title) || "course";
       var safe = String(title).replace(/[\\/:*?"<>|]+/g, "_").trim() || "course";
-      return safe + "_总复习笔记.md";
+      return safe + "_期末复习笔记.md";
     },
     async regenerateCourseNote() {
       if (this.noteGenerating) return;
@@ -470,7 +472,7 @@ document.addEventListener("alpine:init", () => {
           [String(cid)], true,
         );
         this._toast(
-          "已触发后台生成总复习笔记，完成后刷新页面查看（约 1-3 分钟）",
+          "已触发后台生成期末复习笔记，完成后刷新页面查看（约 1-3 分钟）",
           "success",
         );
       } catch (e) {
@@ -508,7 +510,7 @@ document.addEventListener("alpine:init", () => {
       if (!this.courseNote) return;
       try {
         await navigator.clipboard.writeText(this.courseNote.content || "");
-        this._toast("已复制总复习笔记 Markdown 到剪贴板", "success");
+        this._toast("已复制期末复习笔记 Markdown 到剪贴板", "success");
       } catch (e) {
         this._toast("复制失败：" + (e?.message || "unknown"), "error");
       }
@@ -565,7 +567,7 @@ document.addEventListener("alpine:init", () => {
     },
     printCourseNote() {
       if (!this.courseNote || !(this.courseNote.content || "").trim()) {
-        this._toast("还没有可打印的总复习笔记", "error");
+        this._toast("还没有可打印的期末复习笔记", "error");
         return;
       }
       var courseTitle = (this.currentCourse && this.currentCourse.title) || "课程";
@@ -579,15 +581,65 @@ document.addEventListener("alpine:init", () => {
       if (this.courseNote.model) {
         meta.push("模型：" + this.courseNote.model);
       }
-      var body = this._printCourseHeader("总复习笔记")
+      var body = this._printCourseHeader("期末复习笔记")
         + (meta.length
           ? '<div class="meta">' + ICS.render.escapeHtml(meta.join(" · ")) + '</div>'
           : '')
         + ICS.render.renderForPrint(this.courseNote.content || "");
       ICS.render.printDocument(
-        this._safePrintName(courseTitle) + "_总复习笔记",
+        this._safePrintName(courseTitle) + "_期末复习笔记",
         body,
       );
+    },
+    printLectureReview() {
+      if (!this.currentLecture
+          || !(this.currentLecture.review || "").trim()) {
+        this._toast("当前课次没有可打印的复习提纲", "error");
+        return;
+      }
+      var courseTitle = (this.currentCourse && this.currentCourse.title) || "课程";
+      var subTitle = this.currentLecture.sub_title || this.currentLecture.sub_id || "";
+      var body = this._printCourseHeader("复习提纲")
+        + '<section class="section">'
+        + '<h2>' + ICS.render.escapeHtml(subTitle)
+        + ' <small>(' + ICS.render.escapeHtml(this.currentLecture.date || "")
+        + ')</small></h2>'
+        + ICS.render.renderForPrint(this.currentLecture.review || "")
+        + '</section>';
+      ICS.render.printDocument(
+        this._safePrintName(courseTitle) + "_" + this._safePrintName(subTitle) + "_复习提纲",
+        body,
+      );
+    },
+    async exportLectureReviewPdf() {
+      if (this.exportingPdf || !this.currentLecture) return;
+      if (!(this.currentLecture.review || "").trim()) {
+        this._toast("当前课次没有可导出的复习提纲", "error");
+        return;
+      }
+      var creds = _loadCreds();
+      if (!creds?.token) {
+        this._toast("未登录或 PAT 缺失", "error");
+        return;
+      }
+      var cid = this.currentLecture.course_id
+        || (this.currentCourse && this.currentCourse.course_id);
+      if (!cid) return;
+      this.exportingPdf = true;
+      try {
+        await ICS.github.triggerExportWorkflow(
+          this.repoOwner, this.repoName, "main", creds.token,
+          String(cid), "PDF", String(this.currentLecture.sub_id), false, true,
+        );
+        this._toast(
+          "已触发后台导出，PDF 将在 1-3 分钟内发送到 RECEIVER_EMAIL",
+          "success",
+        );
+      } catch (e) {
+        this._toast(e?.message || "导出失败", "error");
+      } finally {
+        this.exportingPdf = false;
+      }
     },
     printSelectedLectures() {
       var selected = this.getExportableLectures().filter(
@@ -636,11 +688,17 @@ document.addEventListener("alpine:init", () => {
     },
     gotoPrevLecture() {
       var lec = this.prevLecture();
-      if (lec) { this._go("detail", { subId: lec.sub_id }); this._scrollToTop(); }
+      if (lec) {
+        this._go("detail", { subId: lec.sub_id, detailView: this.detailView });
+        this._scrollToTop();
+      }
     },
     gotoNextLecture() {
       var lec = this.nextLecture();
-      if (lec) { this._go("detail", { subId: lec.sub_id }); this._scrollToTop(); }
+      if (lec) {
+        this._go("detail", { subId: lec.sub_id, detailView: this.detailView });
+        this._scrollToTop();
+      }
     },
     _scrollToTop() {
       var self = this;
@@ -903,8 +961,13 @@ document.addEventListener("alpine:init", () => {
       const c = _loadCreds();
       if (!c) return;
       const keepNote = this.view === "note" ? this.currentCourse?.course_id : null;
+      const keepDetail = this.view === "detail" ? {
+        subId: this.currentLecture?.sub_id,
+        detailView: this.detailView,
+      } : null;
       await this._loadDB(c);
       if (keepNote) this._go("note", { courseId: keepNote });
+      else if (keepDetail && keepDetail.subId) this._go("detail", keepDetail);
       this._toast("Refreshed", "success");
     },
 

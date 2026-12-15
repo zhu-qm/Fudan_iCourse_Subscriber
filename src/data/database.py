@@ -383,13 +383,29 @@ class Database:
         return int(row[0]) if row and row[0] is not None else 0
 
     def update_summary(self, sub_id: str, summary: str, model: str):
-        """Save summary and model name."""
+        """Save summary and model name.
+
+        Any previously stored per-lecture review outline is cleared because
+        it was derived from the old summary; it will be regenerated from the
+        new summary by the runner / course-note pipeline.
+        """
         with self._lock, self.conn:
             self.conn.execute(
                 """UPDATE lectures
-                   SET summary = ?, summary_model = ?
+                   SET summary = ?, summary_model = ?,
+                       review = NULL, review_model = NULL, review_at = NULL
                    WHERE sub_id = ?""",
                 (summary, model, sub_id),
+            )
+
+    def update_review(self, sub_id: str, review: str, model: str):
+        """Save the per-lecture exam review outline and its model name."""
+        with self._lock, self.conn:
+            self.conn.execute(
+                """UPDATE lectures
+                   SET review = ?, review_model = ?, review_at = ?
+                   WHERE sub_id = ?""",
+                (review, model, datetime.now().isoformat(), sub_id),
             )
 
     def get_lecture(self, sub_id: str) -> dict | None:
@@ -426,12 +442,16 @@ class Database:
     def get_course_summaries(self, course_id: str) -> list[dict]:
         """Processed lectures of a course that have a non-empty summary.
 
-        Ordered by date then sub_id; callers that care about lecture periods
-        can re-sort with the sub_title parser (see course_note).
+        Includes the per-lecture ``review`` outline columns so
+        ``CourseNoteGenerator`` can backfill missing outlines and build the
+        course-wide final review note from them.  Ordered by date then
+        sub_id; callers that care about lecture periods can re-sort with the
+        sub_title parser (see course_note).
         """
         with self._lock:
             rows = self.conn.execute(
-                """SELECT sub_id, sub_title, date, summary, processed_at
+                """SELECT sub_id, sub_title, date, summary, review,
+                          review_model, processed_at
                    FROM lectures
                    WHERE course_id = ?
                      AND summary IS NOT NULL

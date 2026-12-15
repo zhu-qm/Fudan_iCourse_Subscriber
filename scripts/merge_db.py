@@ -76,10 +76,10 @@ def merge(local_path: str, remote_path: str):
                 INSERT OR IGNORE INTO main.lectures
                     (sub_id, course_id, sub_title, date, transcript, summary,
                      processed_at, emailed_at, error_msg, error_count, error_stage,
-                     summary_model)
+                     summary_model, review, review_model, review_at)
                 SELECT sub_id, course_id, sub_title, date, transcript, summary,
                        processed_at, emailed_at, error_msg, error_count, error_stage,
-                       summary_model
+                       summary_model, review, review_model, review_at
                 FROM local.lectures
             """)
 
@@ -91,6 +91,9 @@ def merge(local_path: str, remote_path: str):
                     transcript    = COALESCE(l.transcript,    main.lectures.transcript),
                     summary       = COALESCE(l.summary,       main.lectures.summary),
                     summary_model = COALESCE(l.summary_model, main.lectures.summary_model),
+                    review        = COALESCE(l.review,        main.lectures.review),
+                    review_model  = COALESCE(l.review_model,  main.lectures.review_model),
+                    review_at     = COALESCE(l.review_at,     main.lectures.review_at),
                     processed_at  = COALESCE(l.processed_at,  main.lectures.processed_at),
                     emailed_at    = COALESCE(l.emailed_at,    main.lectures.emailed_at),
                     error_msg = CASE

@@ -185,9 +185,9 @@ COURSE_IDS = [
 # 例：CRAWL_TERM=25
 CRAWL_TERM = os.environ.get("CRAWL_TERM", "").strip()
 
-# ── 课程总复习笔记（course-wide exam review note） ─────────────────────────
+# ── 期末复习笔记（per-lecture review outlines → course-wide final review note） ─────────────────────────
 # 每次有课程产出新的课次摘要时，自动基于该课程全部课次摘要重新生成一份
-# 面向期末复习 / 开卷考试的总笔记；也可通过 course_note.yml 手动生成。
+# 每讲先生成约 1/5 长度的复习提纲，再整合成课程期末复习笔记；也可通过 course_note.yml 手动生成。
 COURSE_NOTE_ENABLED = (
     os.environ.get("COURSE_NOTE_ENABLED", "1").strip().lower()
     not in ("0", "false", "no", "off")
@@ -202,3 +202,6 @@ COURSE_NOTE_FINAL_INPUT_CHARS = int(
 )
 # 单次 LLM 请求超时（秒）；总笔记输出较长，默认比单课总结更宽松。
 COURSE_NOTE_TIMEOUT = int(os.environ.get("COURSE_NOTE_TIMEOUT", "600"))
+
+# 每讲「复习提纲」生成超时（秒）。
+REVIEW_TIMEOUT = int(os.environ.get("REVIEW_TIMEOUT", "300"))

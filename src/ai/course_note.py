@@ -1,19 +1,20 @@
-"""Course-wide exam review note synthesized from all lecture summaries.
+"""Course-wide final exam review note synthesized from per-lecture review outlines.
 
-Unlike the per-lecture summaries (``Summarizer.summarize``), this produces a
-single consolidated study document per course, organized by knowledge topic
-rather than by lecture, with LaTeX formulas, quick-reference tables and
-exam-oriented sections.  It is meant to be viewed in the frontend (KaTeX),
-emailed (MathJax/CairoSVG), or exported as a print-ready PDF for open-book
-use.
+Each lecture gets its own compact review outline (~1/5 of the lecture summary)
+via ``src.ai.review.ReviewGenerator``.  This module integrates all lecture
+review outlines of a course into a single final exam review document,
+organized by knowledge topic (or lecture order) with LaTeX formulas and
+quick-reference tables.
 
 Regeneration policy: rebuilt from scratch whenever the set of lecture
-summaries changes.  ``source_hash`` (over ``PROMPT_VERSION`` + every
-``sub_id``/summary pair) lets the generator skip the LLM call when nothing
-changed.  Large courses are handled with a map-reduce pass: lectures are
-grouped into chunks under ``COURSE_NOTE_CHUNK_CHARS``; each chunk produces a
-detailed partial review note, and partial notes are merged under
-``COURSE_NOTE_FINAL_INPUT_CHARS`` before the final synthesis call.
+reviews changes.  Missing reviews for older lectures are backfilled from
+their summaries before the hash is computed, so a course-wide note can always
+be generated for existing courses.  ``source_hash`` (over
+``PROMPT_VERSION`` + every ``sub_id``/review pair) lets the generator skip the
+LLM call when nothing changed.  Large courses are handled with a map-reduce
+pass under ``COURSE_NOTE_CHUNK_CHARS`` / ``COURSE_NOTE_FINAL_INPUT_CHARS``,
+and every stage has an explicit output length budget so the final note never
+exceeds the model's maximum output length.
 """
 
 from __future__ import annotations
@@ -24,10 +25,11 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from src.runtime import config
+from src.ai.review import ReviewGenerator
 from src.ai.summarizer import Summarizer
 
 # Bump when the prompts/synthesis rules change so stored notes regenerate.
-PROMPT_VERSION = "course-review-v2"
+PROMPT_VERSION = "course-review-v3"
 
 _DATE_RE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})")
 _PERIOD_RE = re.compile(r"第\s*(\d+)")
@@ -35,62 +37,58 @@ _FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_-]*\s*\n(.*?)\n```\s*$", re.DOTALL)
 
 # ── Prompts ───────────────────────────────────────────────────────────────
 
-COURSE_REVIEW_SYSTEM_PROMPT = r"""你是一名经验丰富的大学课程助教，正在为学生整理一份可直接用于期末复习和开卷考试的《课程总复习笔记》。
+COURSE_REVIEW_SYSTEM_PROMPT = r"""你是一名经验丰富的大学课程助教，正在为学生整理一份可直接用于期末复习和开卷考试的《课程期末复习笔记》。
 
-你会收到同一门课程所有课次的课堂笔记摘要（按时间顺序排列）。你的任务是把这些分散的内容整合成一份系统、完整、结构清晰的复习资料。请严格遵守以下要求：
+你会收到同一门课程每一讲的「复习提纲」（按讲次时间顺序排列）。你的任务是把这些分散的复习提纲整合成一份系统、完整、结构清晰的期末复习资料。请严格遵守以下要求：
 
 1. **直接输出**：不要包含“好的”“以下是”等客套话，不要用代码块包裹整篇回答，直接输出 Markdown 正文。
-2. **按知识体系组织，不要按课次记流水账**：
-   - 以课程的主题、核心问题或知识模块为主线重新组织全部内容，合并各课次之间重复或相互补充的表述。
-   - 体现跨课次的知识联系、前后发展和因果逻辑（例如某一理论或人物观点如何在后续课次中被修正、对比或扩展）。
-   - 可在相关知识点后以括号注明对应的课次日期或节次（如“（09-08）”“（09-28 第11-12节）”），方便回查，但不要以课次为章节。
-3. **内容完整、重点突出**：
-   - 必须覆盖所有课次中的关键知识点，不得遗漏重要概念与定义、人物、事件、年代、经典文本/案例、理论观点及其论据、推导过程、公式、定理及适用条件、方法与步骤、结论与局限。
-   - 面向开卷考试：把需要快速查阅的信息（概念、公式、时间线、人物/文本对照、易混概念对比等）整理成清晰的表格或列表；对论述题可能用到的论证框架、因果链条和例证要写充分；不要求死记硬背的细节可写得简明但不要删掉。
-   - 在完整覆盖的基础上删除口语化表达、重复内容和无关噪声，语言凝练准确、逻辑通顺。
-   - **严格遵守用户消息中给出的目标字数**：在目标字数内优先保证最重要、最常考的知识点、定义、人物/事件/时间线、公式及适用条件、经典例证和对比关系；次要细节用简洁表述带过，不要逐句复述输入原文，更不要输出远超目标字数的内容。
-4. **严格忠于材料**：只能依据所提供的课次摘要进行归纳、合并和结构化，禁止编造摘要中没有出现的事实、文献或结论。摘要中明显的语音识别同音字、专有名词错误，请结合上下文修正；确实不确定的内容可标注“（原文如此，待核对）”。如果摘要提到作业、考试、签到、报告、论文等课程事项，可在开头或合适位置简要列出提醒。
+2. **按知识点专题或讲次顺序排布**：
+   - 优先以课程的知识点、主题模块为主线重新组织，合并各讲提纲中重复或相互补充的表述，体现跨讲次的知识联系、前后发展和因果逻辑（例如某一理论或人物观点如何在后续讲次中被修正、对比或扩展）。
+   - 如果按讲次顺序更清晰，也可以按讲次顺序排布，并在标题或知识点后标注对应课次日期/节次（如“（09-08）”“（09-28 第11-12节）”）。
+3. **内容要求**：
+   - 必须覆盖每一讲复习提纲中的重点知识、核心概念与定义、核心讲解逻辑（问题—论证/推导—结论）、人物/事件/年代、经典文本/案例、重要方法/公式/定理及适用条件、结论。
+   - 面向开卷考试：把需要快速查阅的信息（概念、公式、时间线、人物/文本对照、易混概念对比等）整理成清晰的表格或列表；对论述题可能用到的论证框架、因果链条和例证要写充分。
+   - **严格遵守用户消息中给出的目标字数**：输出篇幅不得超过该字数；在字数上限内优先保留最重要、最常考的内容，次要细节简洁带过，不要逐句复述输入原文。
+4. **严格忠于材料**：只能依据所提供的复习提纲进行归纳、合并和结构化，禁止编造没有出现的事实、文献或结论。明显的同音字、专有名词错误结合上下文修正；确实不确定的内容可标注“（原文如此，待核对）”。如果材料提到作业、考试、签到、报告、论文等课程事项，可在开头或合适位置简要列出提醒。
 5. **格式规范**：
    - 使用 Markdown。标题只允许使用三级及以下标题（`###`、`####`、`#####`），禁止使用 `#` 和 `##`。
    - 推荐结构（可按学科特点调整）：
      * `### 课程知识全景`：概括课程主线、核心问题与整体框架，给出知识模块清单。
-     * 若干 `### 专题/模块` 详细知识点（可继续用 `####` 细分）。以完整段落为主，适量使用列表和对比表格，不要通篇堆砌 bullet point。
-     * `### 关键速查`：用表格汇总核心概念、人物与时间线/代表作、核心公式与适用条件、易混概念对比等（按课程学科特点取舍）。
-     * `### 易混点与常见考法`：列出容易混淆的概念和易错点，并给出可能的出题角度或答题思路（简答、辨析、论述、计算等）。
-   - 所有数学公式、变量和科学符号必须使用规范的 LaTeX：行内公式用 `$...$`，行间公式用 `$$...$$`，独立公式前后各空一行。LaTeX 公式中不要出现中文字符。
-6. **不要保留原始摘要里的时间戳标签（如 `[页 N @ mm:ss]`），不要提及“根据摘要”“课次摘要”等字眼**，以课程知识本身的口吻直接呈现。"""
+     * 若干 `### 专题/模块` 知识点（可继续用 `####` 细分），以完整段落为主，适量使用列表和对比表格。
+     * `### 关键速查`：用表格汇总核心概念、人物与时间线/代表作、核心公式与适用条件、易混概念对比等。
+     * `### 易混点与常见考法`：列出容易混淆的概念和易错点，并给出可能的出题角度或答题思路。
+   - 数学公式、变量和科学符号必须使用规范的 LaTeX：行内公式用 `$...$`，行间公式用 `$$...$$`，独立公式前后各空一行；LaTeX 公式中不要出现中文字符。
+6. **不要保留原始材料里的时间戳标签，不要提及“复习提纲”“摘要”等字眼**，以课程知识本身的口吻直接呈现。"""
 
-COURSE_REVIEW_MAP_SYSTEM_PROMPT = r"""你是一名大学课程助教，正在为《{course_title}》整理期末复习总笔记。由于课程内容较多，现在先对其中一批课次的笔记摘要做分册整理，之后还会与其他批次合并。
+COURSE_REVIEW_MAP_SYSTEM_PROMPT = r"""你是一名大学课程助教，正在为《{course_title}》整理期末复习笔记。由于课程内容较多，现在先把其中一批讲次的「复习提纲」合并整理为一份阶段性复习要点，之后还会与其他批次合并。
 
 要求：
 1. 直接输出 Markdown 正文，不要客套话，不要用代码块包裹整篇回答；标题只使用 `###` 及以下级别，禁止使用 `#` 和 `##`。
-2. 按知识主题重新组织本批次内容，合并重复、删去口语化噪声；在用户消息给出的目标字数内尽量保留本批次中所有关键知识点，包括概念与定义、人物/事件/年代、经典文本或案例、论点与论据、推导、公式（LaTeX）及适用条件、例子、结论与局限。优先保留核心考点，次要细节简洁带过，严禁逐句照抄原文或超过目标字数。
+2. 按知识点主题或讲次顺序合并、去重，保留每讲复习提纲中的重点知识、核心讲解逻辑、重要方法/公式及适用条件、结论；优先保留核心考点，次要细节简洁带过，严禁逐句照抄原文或超过用户消息给出的目标字数。
 3. 可在知识点后用括号注明对应的课次日期或节次，便于后续合并回查。
 4. 数学公式使用规范的 LaTeX：行内 `$...$`，行间 `$$...$$`，公式中不要出现中文。
-5. 只依据给定摘要，不得编造；同音字、专有名词错误结合上下文修正。"""
+5. 只依据给定复习提纲，不得编造；同音字、专有名词错误结合上下文修正。"""
 
-COURSE_REVIEW_MERGE_SYSTEM_PROMPT = r"""你是一名大学课程助教，正在把《{course_title}》若干批次整理出的复习要点合并为一份连贯、完整的复习资料。
+COURSE_REVIEW_MERGE_SYSTEM_PROMPT = r"""你是一名大学课程助教，正在把《{course_title}》若干批次整理出的复习要点合并为一份连贯的期末复习资料。
 
 要求：
 1. 直接输出 Markdown 正文，不要客套话，不要用代码块包裹整篇回答；标题只使用 `###` 及以下级别，禁止使用 `#` 和 `##`。
-2. 按知识主题重新组织并去重：把不同批次中重复或互补的内容合并，理顺前后逻辑关系；在用户消息给出的目标字数内保留关键知识点、定义、人物/事件/年代、文本/案例、论据、推导、公式及适用条件、例子和结论。优先合并重复内容，严禁逐句照抄原文或超过目标字数。
+2. 按知识点主题或讲次顺序重新组织并去重：把不同批次中重复或互补的内容合并，理顺前后逻辑关系；在用户消息给出的目标字数内保留关键知识、核心讲解逻辑、重要方法/公式及适用条件、结论。优先合并重复内容，严禁逐句照抄原文或超过目标字数。
 3. 保留课次日期/节次标注（如有）。数学公式使用规范的 LaTeX：行内 `$...$`，行间 `$$...$$`，公式中不要出现中文。
 4. 只依据给定材料，不得编造。"""
 
 
-# Output length budgets (in characters).  Without an explicit budget the model
-# tends to reproduce almost the full input, so partial notes can grow larger
-# than the source summaries and a merge step eventually exceeds the model's
-# max output tokens (finish_reason=length).  Each stage is therefore told how
-# long its output should be, and the reduce loop keeps shrinking content.
-MAP_OUTPUT_RATIO = 0.32
+# Output length budgets (in characters).  Each stage is given an explicit
+# target so the model never reproduces the full input and the final note
+# stays below the model's maximum output length.
+MAP_OUTPUT_RATIO = 0.80
 MAP_OUTPUT_MIN = 2500
-MAP_OUTPUT_MAX = 10000
-MERGE_OUTPUT_RATIO = 0.50
-MERGE_OUTPUT_MIN = 3000
-MERGE_OUTPUT_MAX = 14000
-FINAL_OUTPUT_RATIO = 0.35
-FINAL_OUTPUT_MIN = 4000
+MAP_OUTPUT_MAX = 14000
+MERGE_OUTPUT_RATIO = 0.75
+MERGE_OUTPUT_MIN = 2500
+MERGE_OUTPUT_MAX = 16000
+FINAL_OUTPUT_RATIO = 0.90
+FINAL_OUTPUT_MIN = 2500
 FINAL_OUTPUT_MAX = 20000
 
 
@@ -121,26 +119,27 @@ def _lecture_sort_key(lec: dict):
 
 def compute_source_hash(lectures: list[dict]) -> str:
     """Stable hash of everything that affects the note: prompt version +
-    each lecture's (sub_id, summary) in chronological order."""
+    each lecture's (sub_id, review outline) in chronological order."""
     h = hashlib.sha256()
     h.update(PROMPT_VERSION.encode("utf-8"))
     for lec in lectures:
         h.update(b"\x00")
         h.update(str(lec.get("sub_id", "")).encode("utf-8"))
         h.update(b"\x00")
-        summary = str(lec.get("summary") or "")
-        h.update(hashlib.sha256(summary.encode("utf-8")).digest())
+        review = str(lec.get("review") or "")
+        h.update(hashlib.sha256(review.encode("utf-8")).digest())
     return h.hexdigest()
 
 
 def _format_lecture(index: int, lec: dict) -> str:
-    title = str(lec.get("sub_title") or lec.get("sub_id") or f"课次 {index}")
+    """Format one lecture's review outline as a prompt block."""
+    title = str(lec.get("sub_title") or lec.get("sub_id") or f"第 {index} 讲")
     date = str(lec.get("date") or "")
-    header = f"=== 课次 {index}：{title}"
+    header = f"=== 第 {index} 讲：{title}"
     if date and date not in title:
         header += f"（{date}）"
     header += " ==="
-    return header + "\n" + str(lec.get("summary") or "").strip()
+    return header + "\n" + str(lec.get("review") or "").strip()
 
 
 def split_lecture_blocks(blocks: list[str], max_chars: int) -> list[list[str]]:
@@ -211,18 +210,22 @@ class CourseNoteOutcome:
 
 
 class CourseNoteGenerator:
-    """Generate / refresh the course-wide exam review note."""
+    """Generate / refresh the course-wide final exam review note."""
 
     def __init__(self, summarizer: Summarizer | None = None, *,
                  chunk_chars: int | None = None,
                  final_input_chars: int | None = None,
-                 timeout: int | None = None):
+                 timeout: int | None = None,
+                 review_generator: ReviewGenerator | None = None):
         self._summarizer = summarizer or Summarizer()
         self.chunk_chars = max(4000, chunk_chars or config.COURSE_NOTE_CHUNK_CHARS)
         self.final_input_chars = max(
             4000, final_input_chars or config.COURSE_NOTE_FINAL_INPUT_CHARS
         )
         self.timeout = timeout or config.COURSE_NOTE_TIMEOUT
+        self._review_generator = (
+            review_generator or ReviewGenerator(self._summarizer)
+        )
 
     def _complete(self, system_prompt: str, user_prompt: str) -> tuple[str, str]:
         try:
@@ -247,12 +250,33 @@ class CourseNoteGenerator:
             )
         return _strip_code_fence(text), model
 
+    def _ensure_reviews(self, db, lectures: list[dict]) -> None:
+        """Backfill missing per-lecture review outlines from summaries."""
+        for lec in lectures:
+            if str(lec.get("review") or "").strip():
+                continue
+            summary = str(lec.get("summary") or "").strip()
+            if not summary:
+                continue
+            try:
+                review, model = self._review_generator.generate(summary)
+            except Exception as e:
+                raise RuntimeError(
+                    f"failed to generate review outline for lecture "
+                    f"{lec.get('sub_id')}: {e}"
+                ) from e
+            db.update_review(str(lec["sub_id"]), review, model)
+            lec["review"] = review
+            lec["review_model"] = model
+
     def build_note_text(self, course_title: str,
                         lectures: list[dict]) -> tuple[str, str]:
         """Run the LLM workflow and return ``(markdown, models_used)``.
 
-        Single LLM call when all summaries fit under ``chunk_chars``;
-        otherwise map (per chunk) → reduce (merge batches) → final synthesis.
+        Integrates every lecture's review outline.  Single LLM call when all
+        review blocks fit under ``chunk_chars``; otherwise map (per chunk) →
+        reduce (merge batches) → final synthesis.  Output budgets keep every
+        stage within the model's output limit.
         """
         blocks = [
             _format_lecture(i, lec)
@@ -266,10 +290,10 @@ class CourseNoteGenerator:
 
         if total_chars <= self.chunk_chars:
             user_prompt = (
-                f"以下是课程《{course_title}》全部 {len(lectures)} 次课的课堂笔记摘要"
-                f"（按时间顺序排列）。\n"
-                f"请据此整理一份面向期末复习与开卷考试的总复习笔记，"
-                f"输出篇幅控制在约 {final_target} 字以内（不要超过该字数）：\n\n"
+                f"以下是课程《{course_title}》全部 {len(lectures)} 讲的复习提纲"
+                f"（按讲次时间顺序排列）。\n"
+                f"请将其整合为《课程期末复习笔记》，按知识点专题或讲次顺序排布，"
+                f"输出篇幅严格控制在约 {final_target} 字以内（不要超过该字数）：\n\n"
                 + "\n\n".join(blocks)
             )
             content, used = self._complete(
@@ -286,8 +310,8 @@ class CourseNoteGenerator:
                     MAP_OUTPUT_MIN, MAP_OUTPUT_MAX,
                 )
                 user_prompt = (
-                    f"以下是课程《{course_title}》第 {ci}/{len(chunks)} 批课次的"
-                    f"课堂笔记摘要。\n"
+                    f"以下是课程《{course_title}》第 {ci}/{len(chunks)} 批讲次的"
+                    f"复习提纲。\n"
                     f"请整理出本批次的复习要点，供后续与其他批次合并；"
                     f"输出篇幅控制在约 {map_target} 字以内（不要超过该字数）：\n\n"
                     + chunk_text
@@ -333,10 +357,10 @@ class CourseNoteGenerator:
                 parts = merged_parts
 
             final_prompt = (
-                f"以下是课程《{course_title}》全部 {len(lectures)} 次课的复习要点"
+                f"以下是课程《{course_title}》全部 {len(lectures)} 讲的复习要点"
                 f"（由分批整理的要点汇总而来）。\n"
-                f"请将其整合为最终的《课程总复习笔记》，"
-                f"输出篇幅控制在约 {final_target} 字以内（不要超过该字数）：\n\n"
+                f"请将其整合为最终的《课程期末复习笔记》，按知识点专题或讲次顺序排布，"
+                f"输出篇幅严格控制在约 {final_target} 字以内（不要超过该字数）：\n\n"
                 + "\n\n".join(parts)
             )
             content, used = self._complete(
@@ -352,17 +376,21 @@ class CourseNoteGenerator:
     def generate(self, db, course_id: str, *,
                  course_title: str | None = None,
                  force: bool = False) -> CourseNoteOutcome:
-        """Generate and persist the note for ``course_id``.
+        """Generate and persist the final review note for ``course_id``.
 
         Returns status "empty" (no lecture summaries), "unchanged" (stored
         note is up to date and ``force`` is False), or "generated" with the
-        freshly stored note row.  LLM failures propagate as exceptions.
+        freshly stored note row.  Missing per-lecture review outlines are
+        backfilled from lecture summaries first.  LLM failures propagate as
+        exceptions.
         """
         course_id = str(course_id)
         lectures = db.get_course_summaries(course_id)
         lectures.sort(key=_lecture_sort_key)
         if not lectures:
             return CourseNoteOutcome("empty")
+
+        self._ensure_reviews(db, lectures)
 
         source_hash = compute_source_hash(lectures)
         existing = db.get_course_note(course_id)

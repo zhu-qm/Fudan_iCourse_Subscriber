@@ -359,7 +359,7 @@ class Emailer:
         if any_update:
             flags.append("含 PPT 识别·更新")
         if notes:
-            flags.append("含总复习笔记")
+            flags.append("含期末复习笔记")
         if flags:
             subject += "（" + "；".join(flags) + "）"
 
@@ -372,7 +372,7 @@ class Emailer:
             for note in notes_by_title.get(course_title, []):
                 meta = note.get("generated_at") or ""
                 plain_sections.append(
-                    f"\n---------- 课程总复习笔记"
+                    f"\n---------- 课程期末复习笔记"
                     f"{'（生成于 ' + meta + '）' if meta else ''} ----------\n"
                 )
                 plain_sections.append(note.get("content") or "")
@@ -404,7 +404,7 @@ class Emailer:
                 entry += (
                     f' <a href="#{anchor}-note" style="color:#1f4e79;'
                     f'text-decoration:none;font-size:13px;">'
-                    f'（课程总复习笔记）</a>'
+                    f'（期末复习笔记）</a>'
                 )
             toc_items.append(f"<li>{entry}</li>")
         toc_html = (
@@ -445,7 +445,7 @@ class Emailer:
                     f'border:1px solid #bcd8f5;border-radius:8px;'
                     f'padding:4px 20px 16px;margin:16px 0 26px;">'
                     f'<h3 style="color:#1f4e79;margin-top:16px;">'
-                    f'📘 课程总复习笔记 {meta_html}</h3>'
+                    f'📘 课程期末复习笔记 {meta_html}</h3>'
                 )
                 body_parts.append(
                     _md_to_html(note.get("content") or "",

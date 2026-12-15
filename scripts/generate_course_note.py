@@ -6,10 +6,11 @@ Usage:
     python scripts/generate_course_note.py --course-id 30004,30005 --force
     python scripts/generate_course_note.py --course-id 30004 --db data/icourse.db
 
-The note is synthesized from every processed lecture summary of the course
-using the configured LLM providers (same fallback order as lecture summaries).
+The note integrates each lecture's compact review outline (复习提纲). Missing
+outlines for older lectures are generated from their summaries first.  The
+configured LLM providers are used (same fallback order as lecture summaries).
 An existing note is reused unchanged when its source hash still matches all
-lecture summaries; pass ``--force`` to regenerate anyway.
+lecture reviews; pass ``--force`` to regenerate anyway.
 """
 
 from __future__ import annotations

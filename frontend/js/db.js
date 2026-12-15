@@ -199,7 +199,8 @@ function _lectureOrderKey(subTitle) {
 function _getLectures(courseId) {
   const rows = _queryAll(`
     SELECT sub_id, sub_title, date, summary, processed_at,
-           error_stage, error_msg, summary_model, transcript
+           error_stage, error_msg, summary_model, transcript,
+           review, review_model
     FROM lectures WHERE course_id = ?
   `, [courseId]);
   return _sortLectureRows(rows).map((r) => {

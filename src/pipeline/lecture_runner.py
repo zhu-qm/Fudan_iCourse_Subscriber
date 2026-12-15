@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Optional
 
 from src.ai import bucketer
 from src.pipeline.ppt_pipeline import PPTPipeline
+from src.ai.review import ReviewGenerator
 from src.ai.transcriber import IncompleteAudioError, NoAudioStreamError
 from src.runtime import config
 
@@ -68,6 +69,9 @@ class LectureRunner:
         self._transcriber = transcriber
         self._summarizer = summarizer
         self._reporter = reporter
+        self._review_generator = (
+            ReviewGenerator(summarizer) if summarizer is not None else None
+        )
         self._ppt = PPTPipeline(db, scheduler, reporter)
         # Official-transcript segments fetched during the prefetch decision
         # (``_needs_audio``), keyed by sub_id, so ``_get_transcript`` doesn't
@@ -97,6 +101,8 @@ class LectureRunner:
                 sub_title, len(existing["summary"])
             )
             self._schedule_next(next_info)
+            if not (existing.get("review") or "").strip():
+                self._maybe_generate_review(sub_id, existing["summary"])
             self._db.mark_processed(sub_id)
             self._db.clear_error(sub_id)
             # The return value feeds the email batch — suppress it when
@@ -159,6 +165,11 @@ class LectureRunner:
         if summary is None:
             self._release_audio(sub_id)
             return None
+
+        # Per-lecture exam review outline (~1/5 of the summary).  A failure
+        # here is non-fatal: the summary is already saved and the course
+        # note pipeline will backfill missing outlines later.
+        self._maybe_generate_review(sub_id, summary)
 
         # ── Phase G — persist + clear errors ───────────────────────────
         self._db.mark_processed(sub_id)
@@ -393,6 +404,28 @@ class LectureRunner:
             )
             self._db.update_error(sub_id, "summarize", str(e))
             raise
+
+    def _maybe_generate_review(self, sub_id: str, summary: str) -> None:
+        """Generate + persist the compact exam review outline for a lecture."""
+        if self._review_generator is None or not (summary or "").strip():
+            return
+        try:
+            review, model_used = self._review_generator.generate(summary)
+        except Exception as e:
+            self._reporter.info(
+                f"    [WARN] Review outline failed: {type(e).__name__}: {e}"
+            )
+            return
+        try:
+            self._db.update_review(sub_id, review, model_used)
+            self._reporter.info(
+                f"    [OK] Review outline by {model_used}: {len(review)} chars"
+            )
+        except Exception as e:
+            self._reporter.info(
+                f"    [WARN] Failed to save review outline: "
+                f"{type(e).__name__}: {e}"
+            )
 
     def _release_audio(self, sub_id: str):
         try:

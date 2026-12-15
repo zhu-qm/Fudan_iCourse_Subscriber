@@ -287,7 +287,7 @@ async function _triggerDeleteWorkflow(owner, repo, ref, token, courseIds, subIds
 }
 
 async function _triggerExportWorkflow(
-  owner, repo, ref, token, courseId, exportType, subIds, noteOnly
+  owner, repo, ref, token, courseId, exportType, subIds, noteOnly, reviewOnly
 ) {
   // Fires the existing .github/workflows/export.yml workflow_dispatch.
   // The workflow runs scripts/export_course.py (WeasyPrint) and emails
@@ -303,6 +303,7 @@ async function _triggerExportWorkflow(
       export_type: exportType || "PDF",
       sub_ids: subIds || "",
       note_only: noteOnly ? "true" : "false",
+      review_only: reviewOnly ? "true" : "false",
     },
   };
   const res = await fetch(url, {
@@ -352,7 +353,7 @@ async function _triggerCourseNoteWorkflow(owner, repo, ref, token,
   const body = await res.text();
   if (res.status === 403 || res.status === 404) {
     throw new Error(
-      "无法触发总笔记生成 workflow。请确认你的 GitHub PAT 已开启 " +
+      "无法触发期末复习笔记生成 workflow。请确认你的 GitHub PAT 已开启 " +
       "Actions: Read and write 权限，且 course_note.yml 存在于指定分支。" +
       `服务端返回：${res.status} ${body}`
     );

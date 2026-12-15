@@ -14,7 +14,9 @@ Options:
     --pdf         Convert summaries to PDF and send as attachment.
                   Without this flag the summaries are sent as HTML emails.
     --md          Export as Markdown attachment.
-    --note-only   Export only the course-wide exam review note.
+    --note-only   Export only the course-wide final exam review note.
+    --review-only Export the per-lecture review outlines (复习提纲) instead of
+                  full summaries; combine with --sub-ids to pick lectures.
     --include-note
                   Prepend the course review note before the lecture summaries.
     --db          Database path (default: data/icourse.db).
@@ -81,7 +83,7 @@ def _build_html(course_title: str, teacher: str, lectures: list[dict],
         meta_html = (
             f" <small>({' · '.join(meta_parts)})</small>" if meta_parts else ""
         )
-        body_parts.append(f"<h2>课程总复习笔记{meta_html}</h2>")
+        body_parts.append(f"<h2>课程期末复习笔记{meta_html}</h2>")
         body_parts.append(
             _md_to_html(note.get("content") or "", cid_images=cid_images)
         )
@@ -115,7 +117,7 @@ def _build_plain(course_title: str, teacher: str, lectures: list[dict],
     ]
     if note is not None:
         meta = note.get("generated_at") or ""
-        parts.append(f"## 课程总复习笔记{f'（生成于 {meta}）' if meta else ''}")
+        parts.append(f"## 课程期末复习笔记{f'（生成于 {meta}）' if meta else ''}")
         parts.append(note.get("content") or "")
     for lec in lectures:
         # parts.append(f"\n{'─' * 40}")
@@ -253,6 +255,38 @@ def _query_course(db: Database, course_id: str,
     return course_title, teacher, lectures
 
 
+def _query_course_reviews(db: Database, course_id: str,
+                          sub_ids: list[str] | None = None
+                          ) -> tuple[str, str, list[dict]] | None:
+    """Return ``(course_title, teacher, lectures)`` using each lecture's
+    compact review outline as the ``summary`` field (for reuse by the
+    HTML/PDF/Markdown builders)."""
+    course = db.conn.execute(
+        "SELECT * FROM courses WHERE course_id = ?", (course_id,)
+    ).fetchone()
+    if not course:
+        print(f"Course {course_id} not found in database – skipping.")
+        return None
+    rows = db.conn.execute(
+        """SELECT sub_id, sub_title, date, review AS summary
+           FROM lectures
+           WHERE course_id = ? AND review IS NOT NULL
+             AND TRIM(review) != ''
+           ORDER BY CAST(sub_id AS INTEGER) ASC""",
+        (course_id,),
+    ).fetchall()
+    lectures = [dict(row) for row in rows]
+    if sub_ids:
+        wanted = {str(s) for s in sub_ids}
+        lectures = [lec for lec in lectures if str(lec["sub_id"]) in wanted]
+    if not lectures:
+        print(f"No review outlines found for course {course_id} "
+              f"({course['title']}) – skipping.")
+        return None
+    print(f"Found {len(lectures)} review outline(s) for {course['title']}.")
+    return course["title"], course["teacher"], lectures
+
+
 def _query_course_note(db: Database, course_id: str
                        ) -> tuple[str, str, dict] | None:
     """Return ``(course_title, teacher, note_row)`` for *course_id*.
@@ -284,8 +318,15 @@ def _query_course_note(db: Database, course_id: str
 
 
 def _load_export(db: Database, course_id: str, sub_ids: list[str] | None,
-                 *, note_only: bool, include_note: bool):
+                 *, note_only: bool, include_note: bool,
+                 review_only: bool = False):
     """Load (course_title, teacher, lectures, note) according to export mode."""
+    if review_only:
+        result = _query_course_reviews(db, course_id, sub_ids=sub_ids)
+        if result is None:
+            return None
+        course_title, teacher, lectures = result
+        return course_title, teacher, lectures, None
     if note_only:
         result = _query_course_note(db, course_id)
         if result is None:
@@ -329,7 +370,12 @@ def main():
     parser.add_argument(
         "--note-only",
         action="store_true",
-        help="Export only the course-wide exam review note",
+        help="Export only the course-wide final exam review note",
+    )
+    parser.add_argument(
+        "--review-only",
+        action="store_true",
+        help="Export per-lecture review outlines (复习提纲) instead of full summaries",
     )
     parser.add_argument(
         "--include-note",
@@ -341,6 +387,9 @@ def main():
         help="Database path (default: data/icourse.db)",
     )
     args = parser.parse_args()
+
+    if args.note_only and args.review_only:
+        parser.error("--note-only and --review-only cannot be used together")
 
     if not os.path.isfile(args.db):
         print(f"Database not found: {args.db}")
@@ -365,7 +414,13 @@ def main():
 
     note_only = args.note_only
     include_note = args.include_note
-    export_label = "课程总复习笔记" if note_only else "课程摘要导出"
+    review_only = args.review_only
+    if note_only:
+        export_label = "课程期末复习笔记"
+    elif review_only:
+        export_label = "课程复习提纲"
+    else:
+        export_label = "课程摘要导出"
 
     if args.pdf:
         try:
@@ -379,7 +434,8 @@ def main():
         titles: list[str] = []
         for cid in course_ids:
             loaded = _load_export(db, cid, sub_ids=sub_ids,
-                                  note_only=note_only, include_note=include_note)
+                                  note_only=note_only, include_note=include_note,
+                                  review_only=review_only)
             if loaded is None:
                 continue
             course_title, teacher, lectures, note = loaded
@@ -389,7 +445,8 @@ def main():
                                note=note)
             print(f"Generating PDF for {course_title}...")
             pdf_bytes = weasyprint.HTML(string=html).write_pdf()
-            suffix = "review_note" if note_only else "summaries"
+            suffix = ("review_note" if note_only else
+                      "reviews" if review_only else "summaries")
             filename = f"{_safe_filename(course_title)}_{suffix}.pdf"
             attachments.append((pdf_bytes, filename))
             print(f"  PDF ready ({len(pdf_bytes)} bytes): {filename}")
@@ -410,7 +467,8 @@ def main():
         titles: list[str] = []
         for cid in course_ids:
             loaded = _load_export(db, cid, sub_ids=sub_ids,
-                                  note_only=note_only, include_note=include_note)
+                                  note_only=note_only, include_note=include_note,
+                                  review_only=review_only)
             if loaded is None:
                 continue
             course_title, teacher, lectures, note = loaded
@@ -419,7 +477,8 @@ def main():
             markdown: str = _build_plain(course_title, teacher, lectures,
                                          note=note)
             markdown_bytes = markdown.encode("utf-8")
-            suffix = "review_note" if note_only else "summaries"
+            suffix = ("review_note" if note_only else
+                      "reviews" if review_only else "summaries")
             filename = f"{_safe_filename(course_title)}_{suffix}.md"
             attachments.append((markdown_bytes, filename))
             print(f"  Markdown ready ({len(markdown_bytes)} bytes): {filename}")
@@ -439,7 +498,8 @@ def main():
         sent = 0
         for cid in course_ids:
             loaded = _load_export(db, cid, sub_ids=sub_ids,
-                                  note_only=note_only, include_note=include_note)
+                                  note_only=note_only, include_note=include_note,
+                                  review_only=review_only)
             if loaded is None:
                 continue
             course_title, teacher, lectures, note = loaded

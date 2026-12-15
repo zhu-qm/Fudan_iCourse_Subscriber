@@ -21,7 +21,12 @@ on:
         type: string
         default: ""
       note_only:
-        description: "Export only the course-wide exam review note instead of lecture summaries"
+        description: "Export only the course-wide final exam review note instead of lecture summaries"
+        required: false
+        type: boolean
+        default: false
+      review_only:
+        description: "Export per-lecture review outlines (复习提纲) instead of full summaries"
         required: false
         type: boolean
         default: false
@@ -151,6 +156,7 @@ jobs:
           EXPORT_COURSE_ID: ${{ inputs.course_id }}
           EXPORT_SUB_IDS: ${{ inputs.sub_ids }}
           NOTE_ONLY: ${{ inputs.note_only && '1' || '' }}
+          REVIEW_ONLY: ${{ inputs.review_only && '1' || '' }}
         run: |
           case "${{ inputs.export_type }}" in
             "HTML")
@@ -165,6 +171,7 @@ jobs:
           esac
           EXTRA_FLAG=""
           if [ -n "$NOTE_ONLY" ]; then EXTRA_FLAG="--note-only"; fi
+          if [ -n "$REVIEW_ONLY" ]; then EXTRA_FLAG="--review-only"; fi
           if [ -n "$EXPORT_SUB_IDS" ] && [ -z "$NOTE_ONLY" ]; then
             python scripts/export_course.py --course-id "$EXPORT_COURSE_ID" --sub-ids "$EXPORT_SUB_IDS" $EXPORT_FLAG $EXTRA_FLAG
           else

@@ -18,6 +18,11 @@ from src.ai.course_note import (
     compute_source_hash,
     split_lecture_blocks,
 )
+from src.ai.review import (
+    REVIEW_SYSTEM_PROMPT,
+    ReviewGenerator,
+    review_target_chars,
+)
 from src.api.emailer import Emailer
 from src.data import crypto_box, sharder
 from src.data.database import Database
@@ -48,6 +53,9 @@ class _FakeSummarizer:
     def complete(self, system_prompt, user_prompt, timeout=180,
                  temperature=None):
         self.calls.append((system_prompt, user_prompt))
+        if system_prompt == REVIEW_SYSTEM_PROMPT:
+            summary = user_prompt.split("\n\n", 1)[-1].strip()
+            return "- 复习要点：" + summary, "fake/review"
         if system_prompt == COURSE_REVIEW_SYSTEM_PROMPT:
             return "```markdown\n" + self.final_text + "\n```", "fake/final"
         if system_prompt == COURSE_REVIEW_MAP_SYSTEM_PROMPT.replace(
@@ -62,15 +70,15 @@ class _FakeSummarizer:
 class CourseNoteHelperTests(unittest.TestCase):
     def test_source_hash_is_stable_and_changes_with_content(self):
         lectures = [
-            {"sub_id": "1", "summary": "第一讲"},
-            {"sub_id": "2", "summary": "第二讲"},
+            {"sub_id": "1", "review": "第一讲复习"},
+            {"sub_id": "2", "review": "第二讲复习"},
         ]
         h1 = compute_source_hash(lectures)
         h2 = compute_source_hash(list(lectures))
         self.assertEqual(h1, h2)
         changed = [
-            {"sub_id": "1", "summary": "第一讲"},
-            {"sub_id": "2", "summary": "第二讲（修订）"},
+            {"sub_id": "1", "review": "第一讲复习"},
+            {"sub_id": "2", "review": "第二讲复习（修订）"},
         ]
         self.assertNotEqual(h1, compute_source_hash(changed))
         reordered = list(reversed(lectures))
@@ -118,34 +126,47 @@ class CourseNoteGeneratorTests(unittest.TestCase):
 
         outcome = gen.generate(self.db, "101")
         self.assertEqual(outcome.status, "generated")
-        self.assertEqual(len(fake.calls), 1)
-        system_prompt, user_prompt = fake.calls[0]
+        # 2 review-outline calls (backfilled from summaries) + 1 final call.
+        self.assertEqual(len(fake.calls), 3)
+        review_calls = [c for c in fake.calls if c[0] == REVIEW_SYSTEM_PROMPT]
+        self.assertEqual(len(review_calls), 2)
+        for _, user_prompt in review_calls:
+            self.assertIn("字的考前复习提纲", user_prompt)
+        self.assertEqual(self.db.get_lecture("1")["review"],
+                         "- 复习要点：第一讲摘要")
+        self.assertEqual(self.db.get_lecture("1")["review_model"], "fake/review")
+
+        final_calls = [c for c in fake.calls
+                       if c[0] == COURSE_REVIEW_SYSTEM_PROMPT]
+        self.assertEqual(len(final_calls), 1)
+        system_prompt, user_prompt = final_calls[0]
         self.assertEqual(system_prompt, COURSE_REVIEW_SYSTEM_PROMPT)
         self.assertIn("第一讲摘要", user_prompt)
         self.assertIn("第二讲摘要", user_prompt)
-        self.assertIn("输出篇幅控制在约", user_prompt)
+        self.assertIn("输出篇幅严格控制在约", user_prompt)
         note = self.db.get_course_note("101")
         self.assertEqual(note["content"], "### 课程知识全景\n总笔记正文")  # fence stripped
         self.assertEqual(note["lecture_count"], 2)
         self.assertEqual(note["model"], "fake/final")
         self.assertIsNone(note["emailed_at"])
 
-        # Unchanged summaries -> no LLM call.
+        # Unchanged reviews -> no LLM call.
         outcome2 = gen.generate(self.db, "101")
         self.assertEqual(outcome2.status, "unchanged")
-        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(len(fake.calls), 3)
 
-        # Changed summary -> regenerate.
+        # Changed summary clears its review -> one review call + final call.
         self.db.update_summary("2", "第二讲摘要（修订）", "fake/model")
+        self.assertIsNone(self.db.get_lecture("2")["review"])
         outcome3 = gen.generate(self.db, "101")
         self.assertEqual(outcome3.status, "generated")
-        self.assertEqual(len(fake.calls), 2)
-        self.assertIn("第二讲摘要（修订）", fake.calls[1][1])
+        self.assertEqual(len(fake.calls), 5)
+        self.assertIn("第二讲摘要（修订）", fake.calls[-1][1])
 
-        # Force regenerates even when unchanged.
+        # Force regenerates even when unchanged (final call only).
         outcome4 = gen.generate(self.db, "101", force=True)
         self.assertEqual(outcome4.status, "generated")
-        self.assertEqual(len(fake.calls), 3)
+        self.assertEqual(len(fake.calls), 6)
 
     def test_no_summaries_returns_empty(self):
         gen = CourseNoteGenerator(_FakeSummarizer(), chunk_chars=4000,
@@ -168,20 +189,22 @@ class CourseNoteGeneratorTests(unittest.TestCase):
         merge_prompt = COURSE_REVIEW_MERGE_SYSTEM_PROMPT.replace(
             "{course_title}", "测试课程")
         prompts = [s for s, _ in fake.calls]
-        # 4 chunks (one lecture each) -> 4 map calls, then 2 merge calls for
-        # two pairs, then 1 final synthesis call.
-        self.assertEqual(prompts[:4], [map_prompt] * 4)
-        self.assertEqual(prompts[4:6], [merge_prompt] * 2)
-        self.assertEqual(prompts[-1], COURSE_REVIEW_SYSTEM_PROMPT)
-        self.assertEqual(len(fake.calls), 7)
-        for _, user_prompt in fake.calls:
-            self.assertIn("输出篇幅控制在约", user_prompt)
+        # 4 review backfill calls + 4 map calls + 2 merge calls + 1 final call.
+        self.assertEqual(prompts.count(REVIEW_SYSTEM_PROMPT), 4)
+        self.assertEqual(prompts.count(map_prompt), 4)
+        self.assertEqual(prompts.count(merge_prompt), 2)
+        self.assertEqual(prompts.count(COURSE_REVIEW_SYSTEM_PROMPT), 1)
+        self.assertEqual(len(fake.calls), 11)
+        for system_prompt, user_prompt in fake.calls:
+            if system_prompt != REVIEW_SYSTEM_PROMPT:
+                self.assertIn("输出篇幅", user_prompt)
         note = self.db.get_course_note("101")
         self.assertEqual(note["lecture_count"], 4)
         self.assertIn("fake/final", note["model"])
 
     def test_truncated_response_is_retried_with_tighter_length_prompt(self):
         _add_lecture(self.db, "1", "2026-09-08第4-5节", "2026-09-08", "第一讲摘要")
+        self.db.update_review("1", "### 复习\n第一讲要点", "fake/review")
 
         class TruncatingSummarizer:
             def __init__(self):
@@ -224,12 +247,46 @@ class CourseNoteGeneratorTests(unittest.TestCase):
         self.assertIsNone(self.db.get_course_note("101"))
 
 
+class ReviewGeneratorTests(unittest.TestCase):
+    def test_target_is_one_fifth_of_summary_with_minimum(self):
+        self.assertEqual(review_target_chars(""), 0)
+        self.assertEqual(review_target_chars("字" * 500), 300)
+        self.assertEqual(review_target_chars("字" * 5000), 1000)
+        self.assertEqual(review_target_chars("字" * 8000), 1600)
+
+    def test_generate_uses_target_and_strips_code_fence(self):
+        class Fake:
+            def __init__(self):
+                self.calls = []
+
+            def complete(self, system_prompt, user_prompt, timeout=180,
+                         temperature=None):
+                self.calls.append((system_prompt, user_prompt))
+                return "```markdown\n### 复习\n- 要点\n```", "fake/model"
+
+        fake = Fake()
+        gen = ReviewGenerator(fake, timeout=30)
+        review, model = gen.generate("字" * 5000)
+        self.assertEqual(review, "### 复习\n- 要点")
+        self.assertEqual(model, "fake/model")
+        system_prompt, user_prompt = fake.calls[0]
+        self.assertEqual(system_prompt, REVIEW_SYSTEM_PROMPT)
+        self.assertIn("约 1000 字的考前复习提纲", user_prompt)
+        self.assertIn("不要超过 1000 字", user_prompt)
+
+    def test_empty_summary_raises(self):
+        gen = ReviewGenerator(_FakeSummarizer(), timeout=30)
+        with self.assertRaises(ValueError):
+            gen.generate("   ")
+
+
 class CourseNoteStorageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self.tmp.name, "src.db")
         self.db = _make_db(self.db_path)
         _add_lecture(self.db, "1", "2026-09-08第4-5节", "2026-09-08", "摘要内容")
+        self.db.update_review("1", "### 复习提纲\n重点内容", "fake/review")
         self.db.upsert_course_note(
             "101", "### 总笔记\n内容", "fake/model",
             "2026-10-01T12:00:00", 1, "hash-1",
@@ -257,8 +314,15 @@ class CourseNoteStorageTests(unittest.TestCase):
             "SELECT content, model, lecture_count, source_hash "
             "FROM course_notes WHERE course_id = '101'"
         ).fetchone()
+        lecture_row = conn.execute(
+            "SELECT review, review_model, review_at FROM lectures "
+            "WHERE sub_id = '1'"
+        ).fetchone()
         conn.close()
         self.assertEqual(row, ("### 总笔记\n内容", "fake/model", 1, "hash-1"))
+        self.assertEqual(lecture_row[0], "### 复习提纲\n重点内容")
+        self.assertEqual(lecture_row[1], "fake/review")
+        self.assertIsNotNone(lecture_row[2])
         self.assertGreaterEqual(len(index["shards"]), 2)
 
     def test_reassemble_tolerates_old_shards_without_course_notes_table(self):
@@ -347,6 +411,24 @@ class CourseNoteStorageTests(unittest.TestCase):
         conn.close()
         self.assertEqual(row[0], "新笔记")
 
+    def test_merge_db_merges_lecture_review_columns(self):
+        remote = os.path.join(self.tmp.name, "remote_review.db")
+        local = os.path.join(self.tmp.name, "local_review.db")
+        rdb = _make_db(remote)
+        _add_lecture(rdb, "1", "2026-09-08第4-5节", "2026-09-08", "摘要内容")
+        rdb.conn.close()
+        ldb = _make_db(local)
+        _add_lecture(ldb, "1", "2026-09-08第4-5节", "2026-09-08", "摘要内容")
+        ldb.update_review("1", "### 复习提纲\n合并测试", "fake/review")
+        ldb.conn.close()
+        merge_db_mod.merge(local, remote)
+        conn = sqlite3.connect(remote)
+        row = conn.execute(
+            "SELECT review, review_model FROM lectures WHERE sub_id = '1'"
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row, ("### 复习提纲\n合并测试", "fake/review"))
+
 
 class CourseNoteEmailAndExportTests(unittest.TestCase):
     def test_emailer_renders_course_note_section(self):
@@ -370,11 +452,11 @@ class CourseNoteEmailAndExportTests(unittest.TestCase):
             raw = smtp.return_value.__enter__.return_value.sendmail.call_args.args[2]
 
         message = Parser(policy=policy.default).parsestr(raw)
-        self.assertIn("含总复习笔记", message["Subject"])
+        self.assertIn("含期末复习笔记", message["Subject"])
         html = message.get_body(preferencelist=("html",)).get_content()
         plain = message.get_body(preferencelist=("plain",)).get_content()
         self.assertIn("课程总笔记测试内容", html)
-        self.assertIn("课程总复习笔记", html)
+        self.assertIn("课程期末复习笔记", html)
         self.assertIn("基于 3 次课整理", html)
         self.assertIn("课程总笔记测试内容", plain)
         self.assertIn("核心考点", html)
@@ -405,10 +487,36 @@ class CourseNoteEmailAndExportTests(unittest.TestCase):
             loaded[0], loaded[1], loaded[2], note=loaded[3],
         )
         self.assertIn("课程总笔记导出内容", html)
-        self.assertIn("课程总复习笔记", html)
+        self.assertIn("课程期末复习笔记", html)
         self.assertNotIn("单次课摘要", html)
         self.assertIn("课程总笔记导出内容", plain)
         self.assertNotIn("单次课摘要", plain)
+        db.conn.close()
+
+    def test_export_helpers_support_review_only_mode(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db_path = os.path.join(tmp.name, "db.sqlite")
+        db = _make_db(db_path)
+        _add_lecture(db, "1", "2026-09-08第4-5节", "2026-09-08", "完整课堂摘要")
+        _add_lecture(db, "2", "2026-09-15第4-5节", "2026-09-15", "另一讲完整摘要")
+        db.update_review("1", "### 复习\n第一讲重点提纲", "fake/review")
+        db.update_review("2", "### 复习\n第二讲重点提纲", "fake/review")
+
+        loaded = export_course._load_export(
+            db, "101", ["1"], note_only=False, include_note=False,
+            review_only=True,
+        )
+        self.assertIsNotNone(loaded)
+        title, teacher, lectures, note = loaded
+        self.assertEqual(len(lectures), 1)
+        self.assertEqual(lectures[0]["summary"], "### 复习\n第一讲重点提纲")
+        html = export_course._build_html(title, teacher, lectures, note=note)
+        plain = export_course._build_plain(title, teacher, lectures, note=note)
+        self.assertIn("第一讲重点提纲", html)
+        self.assertNotIn("完整课堂摘要", html)
+        self.assertNotIn("第二讲重点提纲", html)
+        self.assertIn("第一讲重点提纲", plain)
         db.conn.close()
 
 
