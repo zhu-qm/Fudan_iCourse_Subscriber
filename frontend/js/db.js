@@ -37,21 +37,60 @@ async function _ensureSqlJs() {
   return _SQL;
 }
 
+// Columns added after the original schema.  A cached merged DB (IndexedDB
+// keyed by data-branch commit SHA) or a legacy single-file DB may predate
+// them; add any missing columns in place so queries on `lectures.review`
+// don't fail before the next data-branch re-shard.
+const _LECTURE_EXTRA_COLUMNS = {
+  error_msg: "TEXT",
+  error_count: "INTEGER DEFAULT 0",
+  error_stage: "TEXT",
+  summary_model: "TEXT",
+  review: "TEXT",
+  review_model: "TEXT",
+  review_at: "TEXT",
+};
+const _PPT_EXTRA_COLUMNS = { dhash: "TEXT" };
+
+function _ensureTableColumns(table, columns) {
+  if (!_db) return;
+  var info;
+  try { info = _db.exec("PRAGMA table_info(" + table + ")"); } catch (e) { return; }
+  if (!info.length || !info[0].values) return;  // table absent
+  var existing = {};
+  for (var i = 0; i < info[0].values.length; i++) {
+    existing[info[0].values[i][1]] = true;
+  }
+  var names = Object.keys(columns);
+  for (var j = 0; j < names.length; j++) {
+    var name = names[j];
+    if (!existing[name]) {
+      _db.exec("ALTER TABLE " + table + " ADD COLUMN " + name + " " + columns[name]);
+    }
+  }
+}
+
+function _applySchemaAndMigrations() {
+  // CREATE TABLE IF NOT EXISTS creates any missing tables (e.g. course_notes
+  // on a cached/legacy DB) without touching existing ones.
+  _db.exec(_schemaSql());
+  _ensureTableColumns("lectures", _LECTURE_EXTRA_COLUMNS);
+  _ensureTableColumns("ppt_pages", _PPT_EXTRA_COLUMNS);
+  _db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
+}
+
 async function _initFromBytes(dbBytes) {
-  // Legacy path — accepts a single monolithic sqlite file.
-  // Kept so older deployments (pre-shard data branch) still load.
+  // Legacy path — accepts a single monolithic sqlite file, including the
+  // merged DB cached in IndexedDB for the current data-branch commit.
   const SQL = await _ensureSqlJs();
   _db = dbBytes ? new SQL.Database(dbBytes) : new SQL.Database();
-  if (!dbBytes) _db.exec(_schemaSql());
-  // Ensure new tables exist when loading a cached DB from an older version
-  _db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
+  _applySchemaAndMigrations();
 }
 
 async function _initEmpty() {
   const SQL = await _ensureSqlJs();
   _db = new SQL.Database();
-  _db.exec(_schemaSql());
-  _db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
+  _applySchemaAndMigrations();
 }
 
 function _exportDB() {
