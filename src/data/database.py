@@ -6,6 +6,7 @@ import threading
 from datetime import datetime
 
 from src.runtime import config
+from src.runtime.error_policy import is_transient_error
 from src.data.schema import (
     LECTURES_MIGRATION_COLUMNS,
     PPT_PAGES_MIGRATION_COLUMNS,
@@ -196,6 +197,11 @@ class Database:
                                   max_errors: int = 3) -> list[dict]:
         """Return lectures that need (re-)processing.
 
+        Rows whose last error is classified as *transient* (network/WebVPN/
+        ffmpeg download failure, see ``error_policy``) are always returned
+        regardless of ``error_count`` — a run of gateway timeouts must not
+        permanently abandon a lecture whose video is actually fine.
+
         Only returns lectures whose ``error_count`` is below *max_errors* —
         a permanently-failing lecture (e.g. ``get-sub-info`` RuntimeError
         for a removed recording) is abandoned after that many attempts
@@ -204,15 +210,21 @@ class Database:
         query = (
             "SELECT * FROM lectures"
             " WHERE processed_at IS NULL"
-            "   AND (error_count IS NULL OR error_count < ?)"
         )
-        params: tuple = (max_errors,)
+        params: tuple = ()
         if course_id:
             query += " AND course_id = ?"
-            params = (max_errors, course_id)
+            params = (course_id,)
         with self._lock:
             rows = self.conn.execute(query, params).fetchall()
-        return [dict(row) for row in rows]
+        out = []
+        for row in rows:
+            row_dict = dict(row)
+            count = row_dict.get("error_count") or 0
+            if count < max_errors or is_transient_error(
+                    row_dict.get("error_stage"), row_dict.get("error_msg")):
+                out.append(row_dict)
+        return out
 
     def update_transcript(self, sub_id: str, transcript: str):
         with self._lock, self.conn:
@@ -246,16 +258,36 @@ class Database:
                 [(now, sid) for sid in sub_ids],
             )
 
-    def update_error(self, sub_id: str, stage: str, error_msg: str):
-        """Record a processing error for a lecture."""
+    def update_error(self, sub_id: str, stage: str, error_msg: str,
+                     *, transient: bool | None = None):
+        """Record a processing error for a lecture.
+
+        Transient failures (auto-classified by ``error_policy`` unless
+        *transient* is passed explicitly) still update ``error_stage`` /
+        ``error_msg`` so the UI shows the latest failure, but do NOT
+        increment ``error_count`` — otherwise a few WebVPN 5xx / timeout
+        hiccups would exhaust the retry budget and abandon a perfectly good
+        lecture forever.
+        """
+        if transient is None:
+            transient = is_transient_error(stage, error_msg)
         with self._lock, self.conn:
-            self.conn.execute(
-                """UPDATE lectures
-                   SET error_stage = ?, error_msg = ?,
-                       error_count = COALESCE(error_count, 0) + 1
-                   WHERE sub_id = ?""",
-                (stage, error_msg, sub_id),
-            )
+            if transient:
+                self.conn.execute(
+                    """UPDATE lectures
+                       SET error_stage = ?, error_msg = ?,
+                           error_count = COALESCE(error_count, 0)
+                       WHERE sub_id = ?""",
+                    (stage, error_msg, sub_id),
+                )
+            else:
+                self.conn.execute(
+                    """UPDATE lectures
+                       SET error_stage = ?, error_msg = ?,
+                           error_count = COALESCE(error_count, 0) + 1
+                       WHERE sub_id = ?""",
+                    (stage, error_msg, sub_id),
+                )
 
     def clear_error(self, sub_id: str):
         """Clear error state after successful processing."""

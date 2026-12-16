@@ -293,6 +293,20 @@ class LectureRunner:
         except TimeoutError as e:
             self._reporter.info(f"    [SKIP] {e}")
             self._db.update_error(sub_id, "transcribe", str(e))
+            self._release_audio(sub_id)
+            return None, None
+        except Exception as e:
+            # get_video_url()/get_stream_params() raised (WebVPN outage,
+            # timeout, API error...).  That's an infrastructure failure,
+            # not a lecture without a video — record it as a transient
+            # transcribe error so the lecture stays on the retry queue for
+            # the next run instead of being mistaken for "no_video".
+            self._reporter.info(
+                f"    [SKIP] Audio download setup failed, will retry next "
+                f"run: {type(e).__name__}: {e}"
+            )
+            self._db.update_error(sub_id, "transcribe", str(e))
+            self._release_audio(sub_id)
             return None, None
         if handle is None:
             if not config.USE_OFFICIAL_TRANSCRIPT:
@@ -325,11 +339,15 @@ class LectureRunner:
             self._db.mark_processed(sub_id)
             self._release_audio(sub_id)
             return None, None
+        # (No separate transient branch needed: update_error() classifies
+        # stage='transcribe' errors via error_policy, keeping only genuine
+        # no-audio-stream failures on the capped/abandoned path.)
         except IncompleteAudioError as e:
             # Truncated download (ffmpeg may even exit 0 on a server-side
             # cut).  Don't persist the partial transcript — it would
-            # short-circuit the retry — just record the error so the
-            # lecture is retried up to max_errors times.
+            # short-circuit the retry — and record the error as transient
+            # (no error_count increment) so the lecture is retried again on
+            # every following run until the download succeeds.
             self._reporter.info(
                 f"    [SKIP] Incomplete audio, will retry next run: {e}"
             )
@@ -337,6 +355,11 @@ class LectureRunner:
             self._release_audio(sub_id)
             return None, None
         except Exception as e:
+            # Includes ffmpeg failing to open the stream (HTTP 4xx/5xx from
+            # WebVPN, connection reset, timeout...).  Those are transient
+            # infrastructure errors, not a broken recording: update_error
+            # auto-classifies stage='transcribe' as transient, so the
+            # retry budget is not consumed and the next run tries again.
             self._reporter.info(
                 f"    [FAIL] Transcription error: {type(e).__name__}: {e}"
             )

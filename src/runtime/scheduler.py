@@ -140,6 +140,18 @@ class _PendingSpawn:
     in the meantime and abort instead of resurrecting a zombie entry."""
 
 
+class _SpawnFailed:
+    """Sentinel stored in ``_active`` when a background spawn failed before
+    producing a handle (e.g. ``get_video_url`` raised on a WebVPN outage).
+
+    ``get()`` raises the stored exception instead of returning ``None`` so
+    the caller does not mistake an infrastructure failure for the lecture
+    having "no playable video"."""
+
+    def __init__(self, error: BaseException):
+        self.error = error
+
+
 class AudioDownloader:
     """Spawn-and-track concurrent ``ffmpeg`` audio extractions.
 
@@ -160,7 +172,8 @@ class AudioDownloader:
         self.max_concurrent = max_concurrent or config.VIDEO_DOWNLOAD_CONCURRENCY
         self._sem = threading.BoundedSemaphore(self.max_concurrent)
         # sub_id -> AudioHandle (ready) | _PendingSpawn (spawn in flight)
-        self._active: dict[str, "AudioHandle | _PendingSpawn"] = {}
+        #          | _SpawnFailed (spawn raised; error reported via get())
+        self._active: dict[str, "AudioHandle | _PendingSpawn | _SpawnFailed"] = {}
         self._lock = threading.Lock()
         self._reporter = reporter
         os.makedirs(self._dir, exist_ok=True)
@@ -202,102 +215,111 @@ class AudioDownloader:
 
     def _spawn_when_ready(self, client, course_id: str, sub_id: str,
                           pending: _PendingSpawn):
+        acquired = False
         try:
             self._sem.acquire()
-            try:
-                url = client.get_video_url(course_id, sub_id)
-                if not url:
-                    self._pop_if_mine(sub_id, pending)
-                    self._sem.release()
-                    return
-                vpn_url, headers = client.get_stream_params(url)
-                path = os.path.join(self._dir, f"{sub_id}.raw")
-                if os.path.exists(path):
-                    os.remove(path)
-
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-headers", headers,
-                    "-reconnect", "1",
-                    "-reconnect_streamed", "1",
-                    "-reconnect_delay_max", "5",
-                    "-i", vpn_url,
-                    "-vn",
-                    "-ar", "16000",
-                    "-ac", "1",
-                    "-f", "f32le",
-                    path,
-                ]
-                proc = subprocess.Popen(
-                    cmd, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
-
-                # Drain stderr so the pipe never deadlocks.  Keep last few KB
-                # for diagnostics if ffmpeg dies.
-                stderr_chunks: list[bytes] = []
-
-                def _drain():
-                    try:
-                        for chunk in proc.stderr:
-                            stderr_chunks.append(chunk)
-                            if len(stderr_chunks) > 2048:
-                                # keep only the tail to bound memory
-                                del stderr_chunks[: -1024]
-                    except Exception:
-                        pass
-
-                threading.Thread(
-                    target=_drain, name=f"audio-stderr-{sub_id}",
-                    daemon=True,
-                ).start()
-
-                handle = AudioHandle(
-                    sub_id=sub_id, path=path,
-                    process=proc, stderr_chunks=stderr_chunks,
-                )
-
-                # Install the handle — unless release() already removed our
-                # pending entry (e.g. get() timed out and the caller gave
-                # up).  In that case nobody will ever release this handle,
-                # so kill the orphan ffmpeg here instead of letting it hold
-                # a download slot for the rest of the run.
-                with self._lock:
-                    installed = self._active.get(sub_id) is pending
-                    if installed:
-                        self._active[sub_id] = handle
-                if not installed:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
-                    self._sem.release()
-                    if os.path.exists(path):
-                        try:
-                            os.remove(path)
-                        except OSError:
-                            pass
-                    return
-
-                if self._reporter:
-                    self._reporter.audio_prefetch_start(sub_id)
-
-                # Background monitor: release the semaphore slot when
-                # ffmpeg exits.  We do NOT pop from _active here — that's
-                # the caller's job (via release()).
-                threading.Thread(
-                    target=self._monitor, args=(handle,),
-                    name=f"audio-monitor-{sub_id}", daemon=True,
-                ).start()
-            except Exception:
+            acquired = True
+            url = client.get_video_url(course_id, sub_id)
+            if not url:
                 self._pop_if_mine(sub_id, pending)
-                self._sem.release()
-                raise
-        except Exception as e:
+                return
+            vpn_url, headers = client.get_stream_params(url)
+            path = os.path.join(self._dir, f"{sub_id}.raw")
+            if os.path.exists(path):
+                os.remove(path)
+
+            cmd = [
+                "ffmpeg", "-y",
+                "-headers", headers,
+                "-reconnect", "1",
+                "-reconnect_streamed", "1",
+                "-reconnect_delay_max", "5",
+                "-i", vpn_url,
+                "-vn",
+                "-ar", "16000",
+                "-ac", "1",
+                "-f", "f32le",
+                path,
+            ]
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+
+            # Drain stderr so the pipe never deadlocks.  Keep last few KB
+            # for diagnostics if ffmpeg dies.
+            stderr_chunks: list[bytes] = []
+
+            def _drain():
+                try:
+                    for chunk in proc.stderr:
+                        stderr_chunks.append(chunk)
+                        if len(stderr_chunks) > 2048:
+                            # keep only the tail to bound memory
+                            del stderr_chunks[: -1024]
+                except Exception:
+                    pass
+
+            threading.Thread(
+                target=_drain, name=f"audio-stderr-{sub_id}",
+                daemon=True,
+            ).start()
+
+            handle = AudioHandle(
+                sub_id=sub_id, path=path,
+                process=proc, stderr_chunks=stderr_chunks,
+            )
+
+            # Install the handle — unless release() already removed our
+            # pending entry (e.g. get() timed out and the caller gave
+            # up).  In that case nobody will ever release this handle,
+            # so kill the orphan ffmpeg here instead of letting it hold
+            # a download slot for the rest of the run.
+            with self._lock:
+                installed = self._active.get(sub_id) is pending
+                if installed:
+                    self._active[sub_id] = handle
+            if not installed:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                return
+
             if self._reporter:
-                self._reporter.audio_prefetch_failed(sub_id, e)
+                self._reporter.audio_prefetch_start(sub_id)
+
+            # Background monitor: release the semaphore slot when
+            # ffmpeg exits.  We do NOT pop from _active here — that's
+            # the caller's job (via release()).
+            threading.Thread(
+                target=self._monitor, args=(handle,),
+                name=f"audio-monitor-{sub_id}", daemon=True,
+            ).start()
+            # Ownership of the slot passes to the monitor thread.
+            acquired = False
+        except Exception as e:
+            # Keep the failure visible to get() instead of silently popping
+            # the entry (which made get() return None and the caller record
+            # "no_video" for what was actually a transient API/network error).
+            with self._lock:
+                if self._active.get(sub_id) is pending:
+                    self._active[sub_id] = _SpawnFailed(e)
+            if self._reporter:
+                try:
+                    self._reporter.audio_prefetch_failed(sub_id, e)
+                except Exception:
+                    pass
+        finally:
+            if acquired:
+                self._sem.release()
 
     def _monitor(self, handle: AudioHandle):
         handle.process.wait()
@@ -318,6 +340,11 @@ class AudioDownloader:
                     return None
                 if isinstance(entry, AudioHandle):
                     return entry
+                if isinstance(entry, _SpawnFailed):
+                    # Consume the sentinel so a later schedule() can retry
+                    # with a fresh URL.
+                    self._active.pop(sub_id, None)
+                    raise entry.error
             if time.time() > deadline:
                 raise TimeoutError(
                     f"audio download for {sub_id} did not start within "
