@@ -18,6 +18,11 @@ var _FORMULA_PLACEHOLDER_SUFFIX = "";
 /** Replace $...$ and $$...$$ with placeholders so marked won't touch them. */
 function _stashFormulas(mdText) {
   var formulas = [];
+  // Normalize malformed LaTeX delimiters (e.g. "\(a\[...\]") first, so raw
+  // TeX punctuation never leaks through to KaTeX / the rendered page.
+  if (window.ICS.mathfix && window.ICS.mathfix.normalize) {
+    try { mdText = window.ICS.mathfix.normalize(mdText); } catch (e) { /* keep original */ }
+  }
   function stash(replacement) {
     var key = _FORMULA_PLACEHOLDER_PREFIX + formulas.length + _FORMULA_PLACEHOLDER_SUFFIX;
     formulas.push(replacement);

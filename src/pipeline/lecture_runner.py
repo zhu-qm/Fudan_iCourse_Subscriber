@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Optional
 
 from src.ai import bucketer
 from src.pipeline.ppt_pipeline import PPTPipeline
+from src.ai.content_fix import finalize_generated_text
 from src.ai.review import ReviewGenerator
 from src.ai.transcriber import IncompleteAudioError, NoAudioStreamError
 from src.runtime import config
@@ -415,6 +416,9 @@ class LectureRunner:
             )
             summary, model_used = self._summarizer.summarize(
                 course_title, prompt_text,
+            )
+            summary = finalize_generated_text(
+                summary, kind="summary", summarizer=self._summarizer,
             )
             self._reporter.info(
                 f"    [OK] Summary by {model_used}: {len(summary)} chars"

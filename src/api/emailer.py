@@ -18,6 +18,7 @@ import markdown
 from pygments.formatters import HtmlFormatter
 
 from src.runtime import config
+from src.ai.content_fix import normalize_math_delimiters
 
 _MD_EXTENSIONS= ["tables", "fenced_code", "nl2br", "sane_lists", "codehilite"]
 
@@ -194,6 +195,9 @@ def _md_to_html(md_text: str, cid_images: dict | None = None) -> str:
     """
     latex_map: dict[str, str] = {}
     counter = 0
+    # Repair malformed/mixed LaTeX delimiters before extraction so a stray
+    # "\(a\[...\]" never leaks raw TeX punctuation into the rendered output.
+    md_text = normalize_math_delimiters(md_text or "")
 
     def _stash(match):
         nonlocal counter

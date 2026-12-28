@@ -25,11 +25,13 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from src.runtime import config
+from src.ai.content_audit import audit_note_content
+from src.ai.content_fix import finalize_generated_text
 from src.ai.review import ReviewGenerator
 from src.ai.summarizer import Summarizer
 
 # Bump when the prompts/synthesis rules change so stored notes regenerate.
-PROMPT_VERSION = "course-review-v3"
+PROMPT_VERSION = "course-review-v4"
 
 _DATE_RE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})")
 _PERIOD_RE = re.compile(r"第\s*(\d+)")
@@ -368,6 +370,12 @@ class CourseNoteGenerator:
             )
             models_used.append(used)
 
+        content = finalize_generated_text(
+            content, kind="note", summarizer=self._summarizer,
+        )
+        content = audit_note_content(
+            content, summarizer=self._summarizer,
+        )
         if not content.strip():
             raise RuntimeError("LLM returned an empty course review note")
         model_label = " → ".join(dict.fromkeys(models_used))

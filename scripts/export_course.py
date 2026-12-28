@@ -43,6 +43,7 @@ from html import escape
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.runtime import config
+from src.ai.content_fix import normalize_math_delimiters  # noqa: E402
 from src.data.database import Database  # noqa: E402
 from src.api.emailer import _EMAIL_CSS, _PYGMENTS_CSS, _md_to_html  # noqa: E402
 
@@ -118,12 +119,12 @@ def _build_plain(course_title: str, teacher: str, lectures: list[dict],
     if note is not None:
         meta = note.get("generated_at") or ""
         parts.append(f"## 课程期末复习笔记{f'（生成于 {meta}）' if meta else ''}")
-        parts.append(note.get("content") or "")
+        parts.append(normalize_math_delimiters(note.get("content") or ""))
     for lec in lectures:
         # parts.append(f"\n{'─' * 40}")
         parts.append(f"## {lec['sub_title']} ({lec['date']})")
         # parts.append("─" * 40)
-        parts.append(lec["summary"])
+        parts.append(normalize_math_delimiters(lec["summary"]))
     return "\n".join(parts)
 
 

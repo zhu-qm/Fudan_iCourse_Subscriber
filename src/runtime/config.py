@@ -205,3 +205,32 @@ COURSE_NOTE_TIMEOUT = int(os.environ.get("COURSE_NOTE_TIMEOUT", "600"))
 
 # 每讲「复习提纲」生成超时（秒）。
 REVIEW_TIMEOUT = int(os.environ.get("REVIEW_TIMEOUT", "300"))
+
+# ── 生成后校对层（笔误/公式修正 + LaTeX 定界符规范化） ───────────────────
+# 作用于单次课摘要、单讲复习提纲与期末复习笔记；公式定界符规范化始终生效，
+# LLM 校对可通过 CONTENT_PROOFREAD_ENABLED=0 关闭，失败时自动回退原文。
+CONTENT_PROOFREAD_ENABLED = (
+    os.environ.get("CONTENT_PROOFREAD_ENABLED", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+# 单次校对 LLM 请求超时（秒）。
+CONTENT_PROOFREAD_TIMEOUT = int(
+    os.environ.get("CONTENT_PROOFREAD_TIMEOUT", "300")
+)
+# 长文稿按标题/段落分块校对，每块最大字符数。
+CONTENT_PROOFREAD_CHUNK_CHARS = int(
+    os.environ.get("CONTENT_PROOFREAD_CHUNK_CHARS", "6000")
+)
+
+# ── 期末复习笔记存疑点检测（只追加“待核对”标注，不改写原文） ─────────────
+# 仅在期末复习笔记生成后运行一次，只报告高置信度的严重前后矛盾/硬伤。
+CONTENT_AUDIT_ENABLED = (
+    os.environ.get("CONTENT_AUDIT_ENABLED", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+# 单次审核 LLM 请求超时（秒）。
+CONTENT_AUDIT_TIMEOUT = int(os.environ.get("CONTENT_AUDIT_TIMEOUT", "300"))
+# 每篇笔记最多标注的疑点条数（宁缺毋滥）。
+CONTENT_AUDIT_MAX_ISSUES = int(
+    os.environ.get("CONTENT_AUDIT_MAX_ISSUES", "5")
+)

@@ -207,6 +207,25 @@ class Summarizer:
             "All LLM models failed:\n" + "\n".join(errors)
         )
 
+    def proofread(self, kind: str, text: str, *,
+                  timeout: int = 300) -> tuple[str, str]:
+        """Proofread freshly generated Markdown with the same fallback order.
+
+        Returns ``(corrected_text, model_used)``.  Kept as a separate method
+        so the proofreading layer can be detected via ``getattr`` and skipped
+        by lightweight stand-ins that only implement ``complete()``.
+        """
+        from src.ai.content_fix import build_proofread_prompt
+        system_prompt, user_prompt = build_proofread_prompt(kind, text)
+        return self.complete(system_prompt, user_prompt, timeout=timeout)
+
+    def audit_note(self, note_text: str, *,
+                   timeout: int = 300) -> tuple[str, str]:
+        """Audit a generated course review note for serious contradictions."""
+        from src.ai.content_audit import build_audit_prompt
+        system_prompt, user_prompt = build_audit_prompt(note_text)
+        return self.complete(system_prompt, user_prompt, timeout=timeout)
+
     def summarize(self, title: str, content: str) -> tuple[str, str]:
         """Summarize lecture, trying providers in MODEL_PROVIDERS order.
 

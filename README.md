@@ -117,6 +117,8 @@
 - **自动更新**：每天的 `iCourse Check` 中，有新讲次产出时会生成该讲复习提纲，并自动重新生成该课程的期末复习笔记、随当次汇总邮件发送。可用 `COURSE_NOTE_CHUNK_CHARS`（默认 36000）、`COURSE_NOTE_FINAL_INPUT_CHARS`（默认 60000）、`COURSE_NOTE_TIMEOUT`（默认 600 秒）、`COURSE_NOTE_ENABLED=0`、`REVIEW_TIMEOUT`（默认 300 秒）调整。
 - **前端查看与 PDF**：课程页顶部「期末复习笔记」卡片进入汇总页；单讲「复习」视图和期末复习笔记页都支持浏览器**直接打印 / 另存为 PDF**，以及通过 `export.yml` **后台生成 PDF 并邮件发送**（`--review-only` 导出讲次复习提纲、`--note-only` 导出期末复习笔记）；也支持复制 / 下载 Markdown。
 - **手动生成与补齐**：在 Actions 中运行 **Generate Course Review Note**（`course_note.yml`，输入课程 ID，勾选 `force` 强制重算），或点击前端「重新生成 / 后台生成复习提纲」。对应的命令行脚本为 `scripts/generate_course_note.py --course-id <ID>`。
+- **生成后校对层**：单次课摘要、单讲复习提纲与期末复习笔记生成后会自动经过一层校对：先做 LaTeX 定界符规范化（统一 `$...$` / `$$...$$`，修复 `\(a\[...\]` 这类残缺或混用的定界符，邮件/PDF/前端渲染时也会兜底处理已存内容），再由同一模型通路做一遍笔误与公式校对（漏写平方、上下标或符号错误、括号/环境不配对等）。校对失败或输出异常时自动回退原文；可用 `CONTENT_PROOFREAD_ENABLED=0` 关闭 LLM 校对，`CONTENT_PROOFREAD_TIMEOUT`（默认 300 秒）、`CONTENT_PROOFREAD_CHUNK_CHARS`（默认 6000）调整。
+- **存疑点标注（只标注不改写）**：期末复习笔记生成后还会追加一次高置信度审核，只找出**严重的前后矛盾或明显硬伤**（如前后公式结论相反、同一概念定义冲突、量纲/符号错误等）。原文一字不改，仅在文末追加 `### 待核对` 小节，附原文引用、疑点与依据，供考前向老师/助教核实；没有疑点时不添加任何内容，审核失败自动跳过。可用 `CONTENT_AUDIT_ENABLED=0` 关闭，`CONTENT_AUDIT_MAX_ISSUES`（默认 5）、`CONTENT_AUDIT_TIMEOUT`（默认 300 秒）调整。
 
 > [!TIP]
 >

@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 
 from src.runtime import config
+from src.ai.content_fix import finalize_generated_text
 
 # Bump when the prompt/rules change (stored outlines are not auto-invalidated
 # by this constant today, but it is kept for future migrations).
@@ -93,6 +94,9 @@ class ReviewGenerator:
             + summary
         )
         text, model = self._complete(REVIEW_SYSTEM_PROMPT, user_prompt)
+        text = finalize_generated_text(
+            text, kind="review", summarizer=self._summarizer,
+        )
         text = text.strip()
         if not text:
             raise RuntimeError("LLM returned an empty review outline")
