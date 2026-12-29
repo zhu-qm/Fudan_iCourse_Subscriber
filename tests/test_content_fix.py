@@ -308,6 +308,28 @@ class RenderTimeNormalizationTests(unittest.TestCase):
         py_results = [normalize_math_delimiters(c) for c in cases]
         self.assertEqual(js_results, py_results)
 
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_frontend_render_escapes_lt_inside_inline_math(self):
+        # Regression: "$a<b$" became "\(a<b\)" in HTML and the browser
+        # parsed "<b..." as a tag, swallowing the following text.
+        script = (
+            "global.window = {};"
+            f"require({json.dumps(str(ROOT / 'frontend/js/mathfix.js'))});"
+            "global.marked = { parse: function (s) { return s; } };"
+            "global.DOMPurify = { sanitize: function (s) { return s; } };"
+            f"require({json.dumps(str(ROOT / 'frontend/js/render.js'))});"
+            "const md = '若 $f\\\\in C[a,b]$、$a<b$，则存在 $\\\\lambda$，使';"
+            "process.stdout.write(window.ICS.render.renderMarkdown(md));"
+        )
+        proc = subprocess.run(
+            ["node", "-e", script], text=True, capture_output=True,
+            check=True, timeout=30,
+        )
+        html = proc.stdout
+        self.assertIn("a&lt;b", html)
+        self.assertNotIn("a<b", html)
+        self.assertIn("则存在", html)
+
 
 if __name__ == "__main__":
     unittest.main()

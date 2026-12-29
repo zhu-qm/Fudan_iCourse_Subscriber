@@ -49,10 +49,19 @@ function _stashFormulas(mdText) {
   return { text: text, formulas: formulas };
 }
 
+/** Escape TeX for insertion into HTML so "<" (e.g. $a<b$) is not parsed as a tag. */
+function _escapeFormulaHtml(tex) {
+  return String(tex)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 /** Restore stashed formulas in the HTML output after marked.parse(). */
 function _restoreFormulas(html, formulas) {
   for (var i = 0; i < formulas.length; i++) {
-    html = html.split(_FORMULA_PLACEHOLDER_PREFIX + i + _FORMULA_PLACEHOLDER_SUFFIX).join(formulas[i]);
+    html = html.split(_FORMULA_PLACEHOLDER_PREFIX + i + _FORMULA_PLACEHOLDER_SUFFIX)
+      .join(_escapeFormulaHtml(formulas[i]));
   }
   return html;
 }
